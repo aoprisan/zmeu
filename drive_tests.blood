@@ -34,6 +34,20 @@ test "short data" {
     assert one(.AtaIdentifyDevice, .Short { data: samples.ata_identify(), keep: 511 }) == .Err(.Malformed(.Decode(.Short { need: 512, got: 511 })))
 }
 
+test "what comes after a page is not part of it" {
+    let page = samples.page(0x80, [0x41, 0x42])
+    let buffer = page.clone()
+    for b in std.bytes.of_str("left over from before") { buffer.push(b) }
+    assert one(.ScsiUnitSerial, .Good(buffer))?.data == page
+}
+
+test "capacity without its reserved end, as Linux sends it for ATA drives" {
+    let data = samples.capacity()
+    let a = one(.ScsiReadCapacity16, .Short { data: data.clone(), keep: 16 })?
+    assert a.data.len() == 16 && decode_capacity(a.data)? == zgriptor.scsi.Capacity16.decode(data)?
+    assert one(.ScsiReadCapacity16, .Short { data, keep: 15 }) == .Err(.Malformed(.Decode(.Short { need: 16, got: 15 })))
+}
+
 test "nonsense from a bridge" {
     assert one(.AtaIdentifyDevice, .Good(Vec.filled(512, 0))) == .Err(.Malformed(.Blank))
     assert one(.AtaIdentifyDevice, .Good(Vec.filled(512, 0xff))) == .Err(.Malformed(.Blank))

@@ -194,7 +194,7 @@ priv fn ask_scsi(mut s: Survey, move inquiry: Result<zmeu.Answer, zmeu.Error>, t
     }
     if type_code == DISK || type_code == ZONED_DISK {
         if s.get(.ScsiReadCapacity16, timeout) is .Some(raw) {
-            if (try zgriptor.scsi.Capacity16.decode(raw)) is .Ok(d) { s.facts.add_scsi_capacity(d) }
+            if (try zmeu.decode_capacity(raw)) is .Ok(d) { s.facts.add_scsi_capacity(d) }
         }
         ask_ata(mut s, timeout)
         return

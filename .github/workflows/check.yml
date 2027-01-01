@@ -38,3 +38,28 @@ jobs:
         run: just all
       - name: Compare with the kernel headers
         run: just abi
+
+  # Runs zmeu-info on drives that QEMU emulates, and compares it with nvme-cli, sg3_utils and smartctl.
+  emulated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install QEMU and the reference tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends just clang qemu-system-x86 busybox-static cpio zstd nvme-cli smartmontools sg3-utils
+      # The version matches the pin in workspace.blood. The installer checks the archive's
+      # SHA-256 itself; the line below checks the installer.
+      - name: Install Blood 0.0.30
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+          echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  $RUNNER_TEMP/install.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch the packages in package.lock
+        run: blood pkg fetch
+      - name: Run in QEMU and compare
+        run: just emulated "$RUNNER_TEMP/emulated"

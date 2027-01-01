@@ -242,6 +242,27 @@ priv fn byte_sum(data: [u8]) -> u8 {
     (sum & 0xff).to_u8()
 }
 
+/// READ CAPACITY(16) data has 32 bytes, and the last 16 are reserved (Seagate Table 122). Linux sends only the first 16 for
+/// ATA drives (`ata_scsiop_read_cap`), so the rest may be missing here, and reads as zero.
+pub fn decode_capacity(raw: [u8]) -> zgriptor.scsi.Capacity16 fails { zgriptor.DecodeError } {
+    if raw.len() < 16 { fail .Short { need: 16, got: raw.len() } }
+    let whole: Vec<u8> = Vec.filled(std.num.max(raw.len(), 32), 0)
+    for i in 0..raw.len() { whole[i] = raw[i] }
+    zgriptor.scsi.Capacity16.decode(whole)?
+}
+
+/// How much of a decoded answer is the answer. A VPD page says how long it is, and what comes after it in the buffer can be
+/// left over from an earlier command: an emulated CD drive behind Linux 6.8 sends parts of its INQUIRY data there.
+priv fn used(q: Query, data: [u8]) -> u64 {
+    match q {
+        .ScsiSupportedPages | .ScsiUnitSerial | .ScsiDeviceIdentification(_) | .ScsiBlockCharacteristics => {
+            if data.len() < 4 { return data.len() }
+            std.num.min(4 + (data[2].to_u64() << 8) + data[3].to_u64(), data.len())
+        }
+        _ => data.len()
+    }
+}
+
 /// Whether the data is what was asked for. A bridge can report success and send nonsense.
 priv fn examine(q: Query, data: [u8]) fails { Flaw, zgriptor.DecodeError } {
     // Before the decoders, which would take a block of zeros for a drive without features. A namespace
@@ -278,7 +299,7 @@ priv fn examine(q: Query, data: [u8]) fails { Flaw, zgriptor.DecodeError } {
         .ScsiUnitSerial => { let _ = zgriptor.scsi.UnitSerial.decode(data)? }
         .ScsiDeviceIdentification(_) => { let _ = zgriptor.scsi.DeviceIdentification.decode(data)? }
         .ScsiBlockCharacteristics => { let _ = zgriptor.scsi.BlockCharacteristics.decode(data)? }
-        .ScsiReadCapacity16 => { let _ = zgriptor.scsi.Capacity16.decode(data)? }
+        .ScsiReadCapacity16 => { let _ = decode_capacity(data)? }
         .BlockBytes | .BlockLogicalSize | .BlockPhysicalSize => if data.len() != 8 { fail Flaw.Kind }
     }
 }
@@ -306,7 +327,7 @@ pub fn judge(q: Query, move r: Reply) -> Answer fails { Error } {
         Flaw.Residual { resid } => fail .Malformed(.Residual { resid })
         Flaw.Sense(e) => fail .Malformed(.Sense(e))
     }
-    Answer { query: q, data, sense: r.sense.clone(), status }
+    Answer { query: q, data: data[0..used(q, data)].to_vec(), sense: r.sense.clone(), status }
 }
 
 /// How often a query is repeated after UNIT ATTENTION.
