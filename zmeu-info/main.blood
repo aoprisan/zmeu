@@ -1,2 +1,131 @@
 namespace zmeu_info
-pub fn nothing() {}
+
+priv const VERSION: str = "0.1.0"
+
+priv const USAGE: str = "usage: zmeu-info [OPTIONS] DEVICE
+
+Asks a drive what it is and prints the answers. DEVICE is a whole drive, such as
+/dev/sda, /dev/nvme0n1, /dev/nvme0 or /dev/sg0. It is opened for reading only,
+and only commands that read are sent. A sleeping disk may wake up.
+
+  --json              print JSON
+  --namespace N       ask about this NVMe namespace
+  --timeout SECONDS   for each command, 1 to 600 (30 if left out)
+  --capture DIR       also save the raw answers as zgriptor fixtures, without
+                      serial numbers and other identifiers
+  --keep-identifiers  with --capture: leave them in
+  --emulated          with --capture: mark them as from an emulated drive
+
+It reports what the drive says. That does not show whether the drive is
+erased, healthy or compliant with anything."
+
+/// A message ready to print. `usage` asks for the usage text as well, and exit status 2.
+@derive(Eq, Show)
+pub struct Fault { pub msg: str, pub usage: bool }
+
+pub fn fault(msg: str) -> Fault { Fault { msg: msg.clone(), usage: false } }
+
+priv fn misuse(msg: str) -> Fault { Fault { msg: msg.clone(), usage: true } }
+
+pub struct Options {
+    pub device: str
+    pub json: bool
+    pub space: Option<zmeu.Nsid>
+    pub timeout: zmeu.Timeout
+    pub capture: Option<str>
+    pub keep: bool
+    pub kind: zmeu.capture.Kind
+    pub help: bool
+}
+
+priv fn small(text: str, most: u64) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? { return .None }
+    if n == 0 || n > most { return .None }
+    .Some(n.to_u32())
+}
+
+pub fn parse(args: Vec<str>) -> Options fails { Fault } {
+    let o = Options { device: "", json: false, space: .None, timeout: zmeu.DEFAULT_TIMEOUT, capture: .None, keep: false, kind: .Capture, help: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        let value: str = ""
+        if a == "--namespace" || a == "--timeout" || a == "--capture" {
+            if i == args.len() { fail misuse("$a needs a value") }
+            value = args[i].clone()
+            i += 1
+        }
+        match a {
+            "--json" => { o.json = true }
+            "--keep-identifiers" => { o.keep = true }
+            "--emulated" => { o.kind = .Emulated }
+            "--help" | "-h" => { o.help = true }
+            "--namespace" => {
+                let n = small(value, 0xffff_fffe) ?? { fail misuse("--namespace: not a namespace number: $value") }
+                o.space = zmeu.Nsid.check(n)
+            }
+            "--timeout" => {
+                let n = small(value, 600) ?? { fail misuse("--timeout: not a number of seconds from 1 to 600: $value") }
+                o.timeout = zmeu.Timeout.check(n * 1000) ?? { fail misuse("--timeout: $value") }
+            }
+            "--capture" => {
+                if value.is_empty() { fail misuse("--capture needs a directory") }
+                o.capture = .Some(value)
+            }
+            _ => {
+                if a.starts_with("-") { fail misuse("unknown option: $a") }
+                if !o.device.is_empty() { fail misuse("only one device at a time") }
+                o.device = a
+            }
+        }
+    }
+    if o.help { return o }
+    if o.device.is_empty() { fail misuse("no device named") }
+    if o.capture is .None && (o.keep || o.kind is .Emulated) { fail misuse("--keep-identifiers and --emulated go with --capture") }
+    o
+}
+
+/// Asks the drive that is provided, and returns what to print, and whether the drive answered anything.
+pub fn run(o: Options) -> (str, bool) needs { zmeu.Drive, std.sys.Fs } fails { Fault } {
+    let dir: Option<str> = .None
+    if o.capture is .Some(d) { dir = .Some(prepare(d)?) }
+    let s = zmeu.facts.survey(o.space, o.timeout) catch { e => fail fault("${o.device}: ${e.explain()}") }
+    let d = report(o.device, s)
+    if dir is .Some(to) {
+        let list = zmeu.capture.captures(s.answers, o.keep)
+        d.list("captured")
+        for p in save(to, list, o.kind)? { d.text("", p) }
+        d.close()
+    }
+    let answered = false
+    for a in s.answers { if !(a.status is .Block) { answered = true } }
+    (if o.json { d.to_json() } else { d.to_text() }, answered)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let all = std.os.args()
+            let o = parse(all)?
+            if o.help {
+                std.sys.Stdio.write_out(std.bytes.of_str("$USAGE\n")) catch { std.sys.IoError { .. } => fail fault("cannot write the output") }
+                return 0
+            }
+            let (out, answered) = try {
+                provide { zmeu.Sys, zmeu.Drive.Linux(o.device) } { run(o)? }
+            } catch {
+                Fault { msg, usage } => fail Fault { msg, usage }
+                e => fail fault("${o.device}: ${e.explain()}")
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { std.sys.IoError { .. } => fail fault("cannot write the output") }
+            if answered { 0 } else { 1 }
+        } catch {
+            Fault { msg, usage } => {
+                std.sys.Stdio.eprintln("zmeu-info: $msg")
+                if usage { std.sys.Stdio.eprintln(USAGE) }
+                if usage { 2 } else { 1 }
+            }
+        }
+    }
+}

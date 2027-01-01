@@ -1,0 +1,312 @@
+/// Turns answers into `zgriptor` fixtures, without what identifies the drive. Pure functions: the program writes
+/// the files.
+///
+/// Redaction works twice. First, every field that is known to hold an identifier is overwritten, and areas that
+/// only the vendor understands are set to zero. Then whatever was found there is searched for in all the other answers.
+namespace zmeu.capture
+
+/// One answer, ready to be written.
+@derive(Eq, Show)
+pub struct Capture {
+    pub query: zmeu.Query
+    /// The name that `zgriptor` uses for the structure.
+    pub structure: str
+    pub data: Vec<u8>
+    /// What was replaced. Empty if nothing was.
+    pub redacted: Vec<str>
+}
+
+/// How an identifier is overwritten. Each way keeps its length, and leaves an identifier of zeros as it is.
+@derive(Copy, Eq, Show)
+priv enum Mask {
+    /// Every byte but spaces and zeros becomes `X`.
+    Text
+    /// Every byte becomes EEh.
+    Id
+    /// The same, but the first four bits stay. They say how the rest is built, not which drive it is.
+    Naa
+}
+
+/// Something found in a field: what to look for elsewhere, and what to write there.
+@derive(Eq, Show)
+priv struct Secret { find: Vec<u8>, put: Vec<u8> }
+
+/// The structure name, or nothing for a value of the block layer, which `zgriptor` has no structure for.
+pub fn structure(q: zmeu.Query) -> Option<str> {
+    match q {
+        .NvmeIdentifyController => .Some("nvme identify controller")
+        .NvmeIdentifyNamespace(_) => .Some("nvme identify namespace")
+        .NvmeSmartLog => .Some("nvme smart log")
+        .NvmeSanitizeStatus => .Some("nvme sanitize status log")
+        .AtaIdentifyDevice => .Some("ata identify device")
+        .AtaIdentifyPacketDevice => .Some("ata identify packet device")
+        .AtaSmartData => .Some("ata smart read data")
+        .AtaSmartThresholds => .Some("ata smart read thresholds")
+        .ScsiInquiry => .Some("scsi standard inquiry")
+        .ScsiSupportedPages => .Some("scsi vpd 00h")
+        .ScsiUnitSerial => .Some("scsi vpd 80h")
+        .ScsiDeviceIdentification(_) => .Some("scsi vpd 83h")
+        .ScsiBlockCharacteristics => .Some("scsi vpd b1h")
+        .ScsiReadCapacity16 => .Some("scsi read capacity 16")
+        .BlockBytes | .BlockLogicalSize | .BlockPhysicalSize => .None
+    }
+}
+
+priv fn all_zero(b: [u8]) -> bool {
+    for x in b { if x != 0 { return false } }
+    true
+}
+
+priv fn masked(b: [u8], how: Mask) -> Vec<u8> {
+    let out = b.to_vec()
+    if how is .Text {
+        for i in 0..out.len() { if out[i] != ' ' && out[i] != 0 { out[i] = 'X' } }
+        return out
+    }
+    if all_zero(b) { return out }
+    for i in 0..out.len() { out[i] = 0xee }
+    if how is .Naa && out.len() > 0 { out[0] = (b[0] & 0xf0) | 0x0e }
+    out
+}
+
+/// Swaps the bytes of each pair, as ATA writes text and the World Wide Name.
+priv fn swapped(b: [u8]) -> Vec<u8> {
+    let out = b.to_vec()
+    for i in 0..out.len() / 2 {
+        out[i * 2] = b[i * 2 + 1]
+        out[i * 2 + 1] = b[i * 2]
+    }
+    out
+}
+
+/// Without spaces and zeros at both ends.
+priv fn trimmed(b: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && (b[from] == ' ' || b[from] == 0) { from += 1 }
+    while to > from && (b[to - 1] == ' ' || b[to - 1] == 0) { to -= 1 }
+    b[from..to].to_vec()
+}
+
+/// Anything shorter could turn up by chance.
+priv const SHORTEST: u64 = 5
+
+priv fn one_value(b: [u8]) -> bool {
+    for x in b { if x != b[0] { return false } }
+    true
+}
+
+priv fn learn(mut secrets: Vec<Secret>, move find: Vec<u8>, move put: Vec<u8>) {
+    if find.len() < SHORTEST || one_value(find) { return }
+    secrets.push(Secret { find, put })
+}
+
+/// What an answer is made of while it is being redacted.
+priv struct Work { data: Vec<u8>, notes: Vec<str> }
+
+priv fn note(mut w: Work, text: str) {
+    for n in w.notes { if n == text { return } }
+    w.notes.push(text.clone())
+}
+
+/// Overwrites a field and remembers what it held.
+priv fn hide(mut w: Work, mut secrets: Vec<Secret>, from: u64, to: u64, how: Mask, name: str) {
+    if to > w.data.len() || from >= to { return }
+    let old = w.data[from..to].to_vec()
+    let new = masked(old, how)
+    if new == old { return }
+    for i in 0..new.len() { w.data[from + i] = new[i] }
+    note(mut w, name)
+    if how is .Text {
+        let whole = trimmed(old)
+        learn(mut secrets, whole.clone(), masked(whole, .Text))
+        // Its last word as well: a T10 vendor ID designator often has the model before the serial number.
+        let start = whole.len()
+        while start > 0 && whole[start - 1] != ' ' { start -= 1 }
+        if start > 0 {
+            let word = whole[start..whole.len()].to_vec()
+            learn(mut secrets, word.clone(), masked(word, .Text))
+        }
+    } else {
+        learn(mut secrets, old.clone(), new)
+        // The same identifier written out in hexadecimal.
+        for hex in [std.enc.hex_str(old), std.enc.hex_str(old).upper()] {
+            let text = std.bytes.of_str(hex)
+            learn(mut secrets, text.clone(), masked(text, .Text))
+        }
+    }
+}
+
+/// Sets an area to zero whose content nobody outside the vendor knows.
+priv fn clear(mut w: Work, from: u64, to: u64, name: str) {
+    if to > w.data.len() || all_zero(w.data[from..to]) { return }
+    for i in from..to { w.data[i] = 0 }
+    note(mut w, name)
+}
+
+/// The fields that hold identifiers.
+priv fn hide_fields(mut w: Work, mut secrets: Vec<Secret>, q: zmeu.Query) {
+    match q {
+        // Base 2.1, Figure 312.
+        .NvmeIdentifyController => {
+            hide(mut w, mut secrets, 4, 24, .Text, "serial number")
+            hide(mut w, mut secrets, 112, 128, .Id, "FRU GUID")
+            hide(mut w, mut secrets, 768, 1024, .Text, "subsystem NQN")
+            clear(mut w, 3072, 4096, "vendor area set to zero")
+        }
+        // NVM Command Set, Identify Namespace: NGUID, EUI64 and the vendor specific bytes.
+        .NvmeIdentifyNamespace(_) => {
+            hide(mut w, mut secrets, 104, 120, .Id, "NGUID")
+            hide(mut w, mut secrets, 120, 128, .Id, "EUI-64")
+            clear(mut w, 384, 4096, "vendor area set to zero")
+        }
+        // ACS-3, Table 45. The text and the name are turned to reading order first, and back afterwards.
+        .AtaIdentifyDevice | .AtaIdentifyPacketDevice => {
+            w.data = swapped(w.data)
+            hide(mut w, mut secrets, 20, 40, .Text, "serial number")
+            hide(mut w, mut secrets, 216, 224, .Naa, "World Wide Name")
+            hide(mut w, mut secrets, 224, 232, .Id, "World Wide Name extension")
+            clear(mut w, 258, 320, "vendor area set to zero")
+            hide(mut w, mut secrets, 352, 412, .Text, "media serial number")
+            w.data = swapped(w.data)
+        }
+        // ACS-3, 7.48.6: bytes 386 to 510 are vendor specific. So are the attributes, which are the point of the capture.
+        .AtaSmartData => clear(mut w, 386, 511, "vendor area set to zero")
+        // The thresholds end at byte 361.
+        .AtaSmartThresholds => clear(mut w, 362, 511, "vendor area set to zero")
+        .ScsiUnitSerial => {
+            let end = w.data.len()
+            hide(mut w, mut secrets, 4, end, .Text, "serial number")
+        }
+        .ScsiDeviceIdentification(_) => hide_designators(mut w, mut secrets)
+        _ => {}
+    }
+}
+
+/// SPC-3, 7.6.3. The page was decoded before, so the lengths fit; they are checked all the same.
+priv fn hide_designators(mut w: Work, mut secrets: Vec<Secret>) {
+    let at: u64 = 4
+    while at + 4 <= w.data.len() {
+        let end = at + 4 + w.data[at + 3].to_u64()
+        if end > w.data.len() { break }
+        let text = w.data[at] & 0x0f == 2 || w.data[at] & 0x0f == 3
+        match w.data[at + 1] & 0x0f {
+            // Relative target port, target port group and logical unit group: small numbers.
+            4 | 5 | 6 => {}
+            // The first 8 bytes are the name of the maker.
+            1 => hide(mut w, mut secrets, std.num.min(at + 12, end), end, .Text, "T10 vendor ID designator")
+            3 => hide(mut w, mut secrets, at + 4, end, .Naa, "NAA designator")
+            _ => hide(mut w, mut secrets, at + 4, end, if text { .Text } else { .Id }, "designators")
+        }
+        at = end
+    }
+}
+
+/// Replaces every copy of a secret. Returns whether there was one.
+priv fn scrub(mut data: Vec<u8>, s: Secret) -> bool {
+    let size = s.find.len()
+    if data.len() < size { return false }
+    let found = false
+    let at: u64 = 0
+    while at + size <= data.len() {
+        if data[at] == s.find[0] && data[at..at + size] == s.find {
+            for i in 0..size { data[at + i] = s.put[i] }
+            found = true
+            at += size
+        } else { at += 1 }
+    }
+    found
+}
+
+priv fn sum_of(data: [u8]) -> u64 {
+    let sum: u64 = 0
+    for b in data { sum += b.to_u64() }
+    sum
+}
+
+/// The last byte makes all 512 add up to zero. IDENTIFY data has that only if byte 510 is A5h (ACS-3, word 255).
+priv fn reseal(mut w: Work, q: zmeu.Query) {
+    if w.data.len() != 512 { return }
+    let last: u64 = 511
+    let sealed = match q {
+        .AtaIdentifyDevice | .AtaIdentifyPacketDevice => w.data[last - 1] == 0xa5
+        .AtaSmartData | .AtaSmartThresholds => true
+        _ => false
+    }
+    if !sealed || sum_of(w.data) % 256 == 0 { return }
+    w.data[last] = 0
+    w.data[last] = ((256 - sum_of(w.data) % 256) % 256).to_u8()
+    note(mut w, "checksum recomputed")
+}
+
+/// Takes the answers of one drive, all together, because one may hold the serial number of another.
+/// With `keep`, they are left as they are.
+pub fn captures(answers: Vec<zmeu.Answer>, keep: bool) -> Vec<Capture> {
+    let secrets: Vec<Secret> = []
+    let works: Vec<(zmeu.Query, Work)> = []
+    for a in answers {
+        if structure(a.query) is .None { continue }
+        let w = Work { data: a.data.clone(), notes: [] }
+        if !keep { hide_fields(mut w, mut secrets, a.query) }
+        works.push((a.query, w))
+    }
+    // The longest first: a short one may be a part of it.
+    secrets.sort_by({ a, b => b.find.len().cmp(a.find.len()) })
+    let out: Vec<Capture> = []
+    for (q, before) in works {
+        let w = Work { data: before.data.clone(), notes: before.notes.clone() }
+        let found = false
+        for s in secrets {
+            if scrub(mut w.data, s) { found = true }
+            let other = swapped(w.data)
+            if scrub(mut other, s) {
+                w.data = swapped(other)
+                found = true
+            }
+        }
+        if found { note(mut w, "copies of identifiers from other fields") }
+        if q.is_ata() { reseal(mut w, q) }
+        out.push(Capture { query: q, structure: structure(q) ?? "", data: w.data.clone(), redacted: w.notes.clone() })
+    }
+    out
+}
+
+/// The model, as the redacted answers give it. Empty if none does.
+pub fn model(list: Vec<Capture>) -> str {
+    let name = ""
+    for c in list {
+        let t: Option<zgriptor.RawText> = match c.query {
+            .NvmeIdentifyController => if (try zgriptor.nvme.IdentifyController.decode(c.data)) is .Ok(d) { .Some(d.model.clone()) } else { .None }
+            .AtaIdentifyDevice | .AtaIdentifyPacketDevice => if (try zgriptor.ata.IdentifyDevice.decode(c.data)) is .Ok(d) { .Some(d.model.clone()) } else { .None }
+            .ScsiInquiry => if (try zgriptor.scsi.Inquiry.decode(c.data)) is .Ok(d) { .Some(d.product.clone()) } else { .None }
+            _ => .None
+        }
+        // ATA comes after INQUIRY and has the longer name.
+        if t is .Some(raw) { if raw.text() is .Some(s) { if !s.trim().is_empty() { name = s.trim().clone() } } }
+    }
+    name
+}
+
+/// The kind of source that a fixture names.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A real drive.
+    Capture
+    /// A drive that QEMU emulates.
+    Emulated
+}
+
+/// The text of a fixture file, in the format of `zgriptor`'s `fixtures/README.md`.
+pub fn fixture(c: Capture, kind: Kind, source: str) -> str {
+    let what = if c.redacted.is_empty() { "none" } else { std.text.join(c.redacted, ", ") }
+    let out = "zgriptor-fixture 1\nkind: ${if kind is .Emulated { "emulated" } else { "capture" }}\nstructure: ${c.structure}\nsource: $source\nredacted: $what\nsize: ${c.data.len()}\n\n"
+    let at: u64 = 0
+    while at < c.data.len() {
+        let end = std.num.min(at + 32, c.data.len())
+        let row: Vec<str> = []
+        for b in c.data[at..end] { row.push(std.enc.hex_str([b])) }
+        out.push("${std.enc.hex_str([(at >> 8).to_u8(), (at & 0xff).to_u8()])}: ${std.text.join(row, " ")}\n")
+        at = end
+    }
+    out
+}

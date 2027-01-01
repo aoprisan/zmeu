@@ -1,0 +1,96 @@
+namespace zmeu.capture
+
+priv fn answer(q: zmeu.Query, data: Vec<u8>) -> zmeu.Answer { zmeu.Answer { query: q, data: data.clone(), sense: [], status: .Block } }
+
+priv fn contains(data: [u8], part: [u8]) -> bool {
+    for i in 0..data.len() { if i + part.len() <= data.len() && data[i..i + part.len()] == part { return true } }
+    false
+}
+
+/// A T10 designator with maker, model and serial number, an NAA one, an EUI-64 one and a port number.
+priv fn identification() -> Vec<u8> {
+    let body: Vec<u8> = [2, 1, 0, 32]
+    for b in std.bytes.of_str("ATA     MADE-UP DISK SERIAL-1234") { body.push(b) }
+    for b in [1u8, 3, 0, 8, 0x50, 1, 2, 3, 4, 5, 6, 7, 1, 2, 0, 8, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 1, 0x14, 0, 4, 0, 0, 0, 1] { body.push(b) }
+    zmeu.samples.page(0x83, body)
+}
+
+priv fn disk() -> Vec<zmeu.Answer> {
+    // A serial number in a place where no field is known, with the bytes of each pair swapped.
+    let smart = zmeu.samples.ata_smart()
+    zmeu.samples.set_ata_text(mut smart, 100, 6, "SERIAL-1234")
+    zmeu.samples.seal(mut smart)
+    [
+        answer(.ScsiInquiry, zmeu.samples.inquiry(0, "ATA"))
+        answer(.ScsiUnitSerial, zmeu.samples.page(0x80, std.bytes.of_str("  SERIAL-1234")))
+        answer(.ScsiDeviceIdentification(.Usual), identification())
+        answer(.ScsiReadCapacity16, zmeu.samples.capacity())
+        answer(.AtaIdentifyDevice, zmeu.samples.ata_identify())
+        answer(.AtaSmartData, smart)
+        answer(.BlockBytes, zmeu.samples.number(512))
+    ]
+}
+
+test "no identifier of a SATA disk is left" {
+    let list = captures(disk(), false)
+    assert list.len() == 6
+    let serial = std.bytes.of_str("SERIAL-1234")
+    let wwn: Vec<u8> = [0x50, 1, 2, 3, 4, 5, 6, 7]
+    for c in list {
+        assert !contains(c.data, serial) && !contains(swapped(c.data), serial)
+        assert !contains(c.data, wwn) && !contains(swapped(c.data), wwn)
+    }
+    let d = zgriptor.ata.IdentifyDevice.decode(list[4].data)?
+    assert d.checksum is .Valid && d.serial.text() == .Some("XXXXXXXXXXX") && d.model.text() == .Some("MADE-UP DISK")
+    assert d.world_wide_name == .Value(0x5eee_eeee_eeee_eeee)
+    let ids = zgriptor.scsi.DeviceIdentification.decode(list[2].data)?.designators
+    assert ids[0].data == std.bytes.of_str("ATA     XXXXXXX XXXX XXXXXXXXXXX")
+    // The two structures still agree with each other, and the port number is not an identifier.
+    assert ids[1].data == [0x5e, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee] && ids[2].data[0] == 0xee && ids[3].data == [0, 0, 0, 1]
+    assert zgriptor.ata.SmartData.decode(list[5].data)?.checksum_valid
+    assert list[5].redacted == ["copies of identifiers from other fields", "checksum recomputed"]
+    assert list[0].redacted.is_empty() && list[3].redacted.is_empty()
+    assert model(list) == "MADE-UP DISK"
+}
+
+test "no identifier of an NVMe drive is left" {
+    let list = captures([answer(.NvmeIdentifyController, zmeu.samples.nvme_controller()), answer(.NvmeIdentifyNamespace(1), zmeu.samples.nvme_namespace())], false)
+    assert !contains(list[0].data, std.bytes.of_str("NVME-SERIAL")) && list[0].data[3080] == 0 && list[0].data[112] == 0xee
+    let c = zgriptor.nvme.IdentifyController.decode(list[0].data)?
+    assert c.serial.text() == .Some("XXXXXXXXXXXXX") && c.model.text() == .Some("MADE-UP NVME")
+    assert list[0].redacted == ["serial number", "FRU GUID", "subsystem NQN", "vendor area set to zero"]
+    assert list[1].data[104] == 0xee && list[1].data[127] == 0xee && list[1].redacted == ["NGUID", "EUI-64"]
+}
+
+test "identifiers of zeros stay zero, and keep means keep" {
+    let empty = zmeu.samples.nvme_namespace()
+    for i in 104..128 { empty[i] = 0 }
+    assert captures([answer(.NvmeIdentifyNamespace(1), empty)], false)[0].data == empty
+    for c in captures(disk(), true) { assert c.redacted.is_empty() }
+    assert captures(disk(), true)[4].data == zmeu.samples.ata_identify()
+}
+
+test "the text of a fixture" {
+    let c = Capture { query: .ScsiReadCapacity16, structure: "scsi read capacity 16", data: Vec.filled(33, 0xa1), redacted: [] }
+    let row = "a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1"
+    assert fixture(c, .Capture, "somewhere") == "zgriptor-fixture 1\nkind: capture\nstructure: scsi read capacity 16\nsource: somewhere\nredacted: none\nsize: 33\n\n0000: $row\n0020: a1\n"
+}
+
+test "arbitrary answers are redacted without a trap, and keep their length" {
+    verify.property(seed: 3, trials: 400) { mut t =>
+        let all = zmeu.Query.all()
+        let list: Vec<zmeu.Answer> = []
+        for _ in 0..3 {
+            let data: Vec<u8> = []
+            let few = t.pick(2) == 0
+            for _ in 0..t.pick(600) { data.push(if few { t.pick(3).to_u8() } else { t.draw<u8>() }) }
+            let q = all[t.pick(all.len())]
+            list.push(answer(q, data))
+        }
+        let out = captures(list, false)
+        let size: u64 = 0
+        for a in list { if structure(a.query) is .Some(_) { size += a.data.len() } }
+        for c in out { size -= c.data.len() }
+        size == 0
+    }
+}

@@ -1,0 +1,266 @@
+/// Asks a drive everything that fits it, and puts the answers side by side. `zgriptor` decodes them.
+namespace zmeu.facts
+
+/// Why a query has no answer.
+@derive(Eq, Show)
+pub enum Why {
+    /// It was asked, and this happened.
+    Failed(zmeu.Error)
+    /// Not asked: the drive does not list this page in VPD page 00h.
+    NotListed
+    /// Not asked: the drive gave no usable VPD page 00h, so it is not known which pages it has.
+    NoPageList
+    /// Not asked: a controller was opened, and no namespace was named.
+    NoNamespace
+    /// Not asked: this SCSI peripheral device type has no such data.
+    NotForType(u8)
+    /// Not asked: the answer that decides about it did not come.
+    NoIdentity
+    /// Not asked: the controller says that it has no Sanitize command.
+    NoSanitize
+    /// Not asked: the drive says that SMART is unsupported or turned off.
+    Smart(zgriptor.ata.Feature)
+}
+
+pub fn Why.explain(w: Why) -> str {
+    match w {
+        .Failed(e) => e.explain()
+        .NotListed => "not asked: the drive does not list this page"
+        .NoPageList => "not asked: the drive gave no usable list of its pages"
+        .NoNamespace => "not asked: no namespace was named"
+        .NotForType(n) => "not asked: SCSI device type ${std.enc.hex_str([n])}h has no such data"
+        .NoIdentity => "not asked: the drive did not say whether it has this"
+        .NoSanitize => "not asked: the controller says that it has no Sanitize command"
+        .Smart(f) => if f is .Disabled { "not asked: SMART is turned off" } else { "not asked: the drive says that it has no SMART" }
+    }
+}
+
+pub fn Why.name(w: Why) -> str {
+    match w {
+        .Failed(e) => e.name()
+        .NotListed => "not_listed"
+        .NoPageList => "no_page_list"
+        .NoNamespace => "no_namespace"
+        .NotForType(_) => "not_for_device_type"
+        .NoIdentity => "no_identity"
+        .NoSanitize => "no_sanitize"
+        .Smart(.Disabled) => "smart_disabled"
+        .Smart(_) => "smart_unsupported"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Missing { pub query: zmeu.Query, pub why: Why }
+
+/// Everything one drive said. Nothing here says that a drive is erased, healthy or compliant.
+@derive(Eq, Show)
+pub struct Survey {
+    pub facts: zgriptor.DriveFacts
+    /// What Linux uses, which is not always what the drive says. None if it did not answer.
+    pub block_bytes: Option<u64>
+    pub block_logical: Option<u64>
+    pub block_physical: Option<u64>
+    /// Every answer that passed the checks, in the order asked.
+    pub answers: Vec<zmeu.Answer>
+    /// Every query without an answer that could have had one, and the reason.
+    pub missing: Vec<Missing>
+}
+
+priv fn Survey.lacks(mut s: Survey, query: zmeu.Query, move why: Why) { s.missing.push(Missing { query, why }) }
+
+/// Asks one thing. An error goes to the list of what is missing, and the survey goes on.
+priv fn Survey.get(mut s: Survey, q: zmeu.Query, timeout: zmeu.Timeout) -> Option<Vec<u8>> needs { zmeu.Drive } {
+    match try zmeu.ask(q, timeout) {
+        .Ok(a) => {
+            s.answers.push(a.clone())
+            .Some(a.data.clone())
+        }
+        .Err(e) => {
+            s.lacks(q, .Failed(e))
+            .None
+        }
+    }
+}
+
+priv fn Survey.block(mut s: Survey, q: zmeu.Query, timeout: zmeu.Timeout) -> Option<u64> needs { zmeu.Drive } {
+    let raw = s.get(q, timeout) ?? { return .None }
+    let r = std.bytes.Reader.new(raw)
+    r.u64_le()
+}
+
+/// Asks everything that fits the drive, one query after the other. `namespace` chooses an NVMe namespace instead
+/// of the one that was opened. Fails only if the device takes neither NVMe nor SCSI commands.
+pub fn survey(space: Option<zmeu.Nsid>, timeout: zmeu.Timeout) -> Survey needs { zmeu.Drive } fails { zmeu.Error } {
+    let s = Survey {
+        facts: zgriptor.DriveFacts.new()
+        block_bytes: .None
+        block_logical: .None
+        block_physical: .None
+        answers: []
+        missing: []
+    }
+    let inquiry = try zmeu.ask(.ScsiInquiry, timeout)
+    let scsi = !(inquiry is .Err(.Unsupported(.Driver)))
+    if scsi {
+        ask_scsi(mut s, move inquiry, timeout)
+    } else {
+        let identity = try zmeu.ask(.NvmeIdentifyController, timeout)
+        if identity is .Err(.Unsupported(.Driver)) { fail .NotADrive(.NoCommands) }
+        ask_nvme(mut s, move identity, space, timeout)
+    }
+    s.block_bytes = s.block(.BlockBytes, timeout)
+    s.block_logical = s.block(.BlockLogicalSize, timeout)
+    s.block_physical = s.block(.BlockPhysicalSize, timeout)
+    s
+}
+
+// `ask` has decoded every answer once already, so the decoders below do not fail. If one did, the fact would
+// be left out.
+
+priv fn ask_nvme(mut s: Survey, move identity: Result<zmeu.Answer, zmeu.Error>, space: Option<zmeu.Nsid>, timeout: zmeu.Timeout) needs { zmeu.Drive } {
+    let sanitize: Option<bool> = .None
+    match move identity {
+        .Ok(a) => {
+            if (try zgriptor.nvme.IdentifyController.decode(a.data)) is .Ok(c) {
+                sanitize = .Some(c.sanitize is .Value(_))
+                s.facts.add_nvme_controller(c)
+            }
+            s.answers.push(a)
+        }
+        .Err(e) => s.lacks(.NvmeIdentifyController, .Failed(e))
+    }
+    let chosen = if space is .Some(_) { space } else { zmeu.Drive.nsid() }
+    match chosen {
+        .Some(n) => {
+            if s.get(.NvmeIdentifyNamespace(n), timeout) is .Some(raw) {
+                if (try zgriptor.nvme.IdentifyNamespace.decode(raw)) is .Ok(d) { s.facts.add_nvme_namespace(d) }
+            }
+        }
+        .None => s.lacks(.NvmeIdentifyNamespace(1), .NoNamespace)
+    }
+    if s.get(.NvmeSmartLog, timeout) is .Some(raw) {
+        if (try zgriptor.nvme.SmartLog.decode(raw)) is .Ok(d) { s.facts.add_nvme_smart(d) }
+    }
+    // A drive may count a log page that it does not have as an error, so it is asked only if it should have it:
+    // the page is mandatory with the Sanitize command.
+    match sanitize {
+        .Some(true) => {
+            if s.get(.NvmeSanitizeStatus, timeout) is .Some(raw) {
+                if (try zgriptor.nvme.SanitizeStatus.decode(raw)) is .Ok(d) { s.facts.add_nvme_sanitize(d) }
+            }
+        }
+        .Some(false) => s.lacks(.NvmeSanitizeStatus, .NoSanitize)
+        .None => s.lacks(.NvmeSanitizeStatus, .NoIdentity)
+    }
+}
+
+// SCSI peripheral device types. SPC-3 Table 83, and T10/BSR INCITS 536 for zoned disks.
+priv const DISK: u8 = 0x00
+priv const OPTICAL: u8 = 0x05
+priv const ZONED_DISK: u8 = 0x14
+
+priv const PAGE_SERIAL: u8 = 0x80
+priv const PAGE_IDENTIFICATION: u8 = 0x83
+priv const PAGE_CHARACTERISTICS: u8 = 0xb1
+
+priv fn ask_scsi(mut s: Survey, move inquiry: Result<zmeu.Answer, zmeu.Error>, timeout: zmeu.Timeout) needs { zmeu.Drive } {
+    let kind: Option<u8> = .None
+    match move inquiry {
+        .Ok(a) => {
+            if (try zgriptor.scsi.Inquiry.decode(a.data)) is .Ok(i) {
+                kind = .Some(i.device_type)
+                s.facts.add_scsi_inquiry(i)
+            }
+            s.answers.push(a)
+        }
+        .Err(e) => s.lacks(.ScsiInquiry, .Failed(e))
+    }
+    let pages: Option<zgriptor.scsi.SupportedPages> = .None
+    if s.get(.ScsiSupportedPages, timeout) is .Some(raw) {
+        if (try zgriptor.scsi.SupportedPages.decode(raw)) is .Ok(p) { pages = .Some(p) }
+    }
+    if s.page(pages, PAGE_SERIAL, .ScsiUnitSerial, timeout) is .Some(raw) {
+        if (try zgriptor.scsi.UnitSerial.decode(raw)) is .Ok(d) { s.facts.add_scsi_serial(d) }
+    }
+    if s.page(pages, PAGE_IDENTIFICATION, .ScsiDeviceIdentification(.Usual), timeout) is .Some(raw) {
+        if (try zgriptor.scsi.DeviceIdentification.decode(raw)) is .Ok(d) { s.facts.add_scsi_identification(d) }
+    }
+    if s.page(pages, PAGE_CHARACTERISTICS, .ScsiBlockCharacteristics, timeout) is .Some(raw) {
+        if (try zgriptor.scsi.BlockCharacteristics.decode(raw)) is .Ok(d) { s.facts.add_scsi_block_characteristics(d) }
+    }
+    let type_code = kind ?? {
+        for q in [zmeu.Query.ScsiReadCapacity16, .AtaIdentifyDevice, .AtaSmartData, .AtaSmartThresholds] { s.lacks(q, .NoIdentity) }
+        return
+    }
+    if type_code == DISK || type_code == ZONED_DISK {
+        if s.get(.ScsiReadCapacity16, timeout) is .Some(raw) {
+            if (try zgriptor.scsi.Capacity16.decode(raw)) is .Ok(d) { s.facts.add_scsi_capacity(d) }
+        }
+        ask_ata(mut s, timeout)
+        return
+    }
+    s.lacks(.ScsiReadCapacity16, .NotForType(type_code))
+    if type_code == OPTICAL {
+        if s.get(.AtaIdentifyPacketDevice, timeout) is .Some(raw) {
+            if (try zgriptor.ata.IdentifyDevice.decode(raw)) is .Ok(d) { s.facts.add_ata_identify(d) }
+        }
+    } else { s.lacks(.AtaIdentifyDevice, .NotForType(type_code)) }
+    s.lacks(.AtaSmartData, .NotForType(type_code))
+    s.lacks(.AtaSmartThresholds, .NotForType(type_code))
+}
+
+/// Asks for a VPD page only if the drive lists it. Page 83h is asked again with more room if it did not fit.
+priv fn Survey.page(mut s: Survey, pages: Option<zgriptor.scsi.SupportedPages>, code: u8, q: zmeu.Query, timeout: zmeu.Timeout) -> Option<Vec<u8>> needs { zmeu.Drive } {
+    let list = pages ?? {
+        s.lacks(q, .NoPageList)
+        return .None
+    }
+    if !list.has(code) {
+        s.lacks(q, .NotListed)
+        return .None
+    }
+    if q is .ScsiDeviceIdentification(.Usual) {
+        let first = try zmeu.ask(q, timeout)
+        if first is .Err(.Malformed(.Decode(.Short { need, .. }))) && need > zmeu.command.room(q) {
+            return s.get(.ScsiDeviceIdentification(.Large), timeout)
+        }
+        match move first {
+            .Ok(a) => {
+                s.answers.push(a.clone())
+                return .Some(a.data.clone())
+            }
+            .Err(e) => {
+                s.lacks(q, .Failed(e))
+                return .None
+            }
+        }
+    }
+    s.get(q, timeout)
+}
+
+priv fn ask_ata(mut s: Survey, timeout: zmeu.Timeout) needs { zmeu.Drive } {
+    let smart: Option<zgriptor.ata.Feature> = .None
+    if s.get(.AtaIdentifyDevice, timeout) is .Some(raw) {
+        if (try zgriptor.ata.IdentifyDevice.decode(raw)) is .Ok(d) {
+            // An incomplete answer does not say what is unsupported.
+            smart = .Some(if d.incomplete { .NotReported } else { d.smart })
+            s.facts.add_ata_identify(d)
+        }
+    }
+    let why: Option<Why> = match smart {
+        .None => .Some(.NoIdentity)
+        .Some(f) => if f is .Unsupported || f is .Disabled { .Some(.Smart(f)) } else { .None }
+    }
+    if why is .Some(w) {
+        s.lacks(.AtaSmartData, w.clone())
+        s.lacks(.AtaSmartThresholds, w)
+        return
+    }
+    let data = s.get(.AtaSmartData, timeout)
+    let limits = s.get(.AtaSmartThresholds, timeout)
+    if data is .Some(a) && limits is .Some(b) {
+        if (try zgriptor.ata.SmartData.decode(a)) is .Ok(x) && (try zgriptor.ata.SmartThresholds.decode(b)) is .Ok(y) {
+            s.facts.add_ata_smart(x, y)
+        }
+    }
+}

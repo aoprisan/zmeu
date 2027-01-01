@@ -60,6 +60,10 @@ pub enum NotDrive {
     FileKind
     /// A part of a drive. Open the whole one.
     Partition
+    /// A device mapper volume, such as an encrypted or a logical volume. Open the drive under it.
+    Mapped
+    /// A device file that is not directly in `/dev`. Linux names the files there, and the name tells the driver.
+    Elsewhere
     /// It takes neither NVMe nor SCSI commands, like a virtio or a loop device.
     NoCommands
 }
@@ -136,18 +140,20 @@ priv const EIO: i32 = 5
 priv const ENXIO: i32 = 6
 priv const EACCES: i32 = 13
 priv const ENODEV: i32 = 19
+priv const EINVAL: i32 = 22
 priv const ENOTTY: i32 = 25
 priv const EOPNOTSUPP: i32 = 95
 priv const ETIMEDOUT: i32 = 110
 
 /// What an errno of an ioctl means. Linux 6.8 returns EPERM for a SCSI command and EACCES for an NVMe command
 /// that the process may not send (`scsi_ioctl.c`, `nvme/host/ioctl.c`), and EINTR for an NVMe
-/// command that it cancelled (`nvme_execute_rq`).
+/// command that it cancelled (`nvme_execute_rq`). Some drivers refuse an ioctl that they do not know with EINVAL
+/// (`scsi_ioctl`), which the structs here cause in no other way.
 pub fn errno_error(q: Query, e: Errno) -> Error {
     let nvme = command.build(q) is .Nvme(_)
     match e.code {
         EPERM | EACCES => .NoPermission(if nvme { .SysAdmin } else { .SysRawio })
-        ENOTTY | EOPNOTSUPP => .Unsupported(.Driver)
+        ENOTTY | EOPNOTSUPP | EINVAL => .Unsupported(.Driver)
         ENODEV | ENXIO => .Gone
         ETIMEDOUT => .Timeout
         EINTR if nvme => .Timeout

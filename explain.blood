@@ -1,0 +1,107 @@
+/// Every error in words, and as a stable name for programs.
+namespace zmeu
+
+priv fn hex8(n: u8) -> str { "${std.enc.hex_str([n])}h" }
+
+pub fn Permission.explain(p: Permission) -> str {
+    match p {
+        .ReadDevice => "no permission to read the device file; run as root, or as a member of the group that owns it"
+        .SysRawio => "Linux lets only a process with CAP_SYS_RAWIO send this command, also if it can read the device"
+        .SysAdmin => "Linux lets only a process with CAP_SYS_ADMIN send this command, also if it can read the device"
+    }
+}
+
+pub fn NotDrive.explain(n: NotDrive) -> str {
+    match n {
+        .FileKind => "not a block device, an NVMe controller or a SCSI generic device"
+        .Partition => "a partition; open the whole drive"
+        .Mapped => "a device mapper volume; open the drive under it"
+        .Elsewhere => "not directly in /dev"
+        .NoCommands => "it takes neither NVMe nor SCSI commands"
+    }
+}
+
+priv fn nvme_text(s: zgriptor.nvme.CompletionStatus) -> str {
+    "status type ${(s.raw >> 8) & 7}, code ${hex8(s.code)}"
+}
+
+pub fn Refusal.explain(r: Refusal) -> str {
+    match r {
+        .Driver => "the driver does not know this request"
+        .IllegalRequest { asc, ascq } => "the drive or its bridge refused the command (sense ${hex8(asc)}/${hex8(ascq)})"
+        .AtaAbort => "the drive aborted the ATA command"
+        .Nvme(s) => "the controller refused the command (${nvme_text(s)})"
+    }
+}
+
+/// `SenseKey.NotReady` to `NotReady`.
+priv fn variant(shown: str) -> str {
+    let parts = shown.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn Report.explain(r: Report) -> str {
+    match r {
+        .Nvme(s) => nvme_text(s)
+        .Scsi { status, sense: .Some(s) } => {
+            let code = match (s.asc, s.ascq) {
+                (.Value(a), .Value(q)) => ", code ${hex8(a)}/${hex8(q)}"
+                _ => ""
+            }
+            "SCSI status ${hex8(status)}, sense key ${variant("${s.key}")}$code${if s.deferred { ", about an earlier command" } else { "" }}"
+        }
+        .Scsi { status, .. } => "SCSI status ${hex8(status)}"
+    }
+}
+
+priv fn decode_text(e: zgriptor.DecodeError) -> str {
+    match e {
+        .Short { need, got } => "too short: needs $need bytes, got $got"
+        .Mismatch { at, want, got } => "byte $at should be $want, is $got"
+        .BadLength { at, declared } => "the length $declared at byte $at does not fit"
+    }
+}
+
+pub fn Flaw.explain(f: Flaw) -> str {
+    match f {
+        .Decode(e) => decode_text(e)
+        .Checksum { sum } => "wrong checksum: the bytes add up to ${hex8(sum)}, not to 00h"
+        .Blank => "every byte is the same"
+        .Residual { resid } => "impossible count of missing bytes: $resid"
+        .Sense(e) => "sense data: ${decode_text(e)}"
+        .Kind => "an answer to something else"
+    }
+}
+
+pub fn Error.explain(e: Error) -> str {
+    match e {
+        .NoPermission(p) => p.explain()
+        .NotADrive(n) => "not a drive: ${n.explain()}"
+        .Unsupported(r) => "unsupported: ${r.explain()}"
+        .Timeout => "timeout"
+        .Gone => "the device is gone"
+        .Transport(.Scsi { host, driver }) => "transport error: host status $host, driver status $driver"
+        .Transport(.Nvme(s)) => "transport error: ${nvme_text(s)}"
+        .Transport(.InputOutput) => "transport error: input/output error"
+        .Device(r) => "device error: ${r.explain()}"
+        .Malformed(f) => "malformed answer: ${f.explain()}"
+        .System(n) => "system error ${n.code}: ${std.os.Errno { code: n.code }.message()}"
+    }
+}
+
+/// A name that does not change, for JSON.
+pub fn Error.name(e: Error) -> str {
+    match e {
+        .NoPermission(.ReadDevice) => "no_permission_read_device"
+        .NoPermission(.SysRawio) => "no_permission_cap_sys_rawio"
+        .NoPermission(.SysAdmin) => "no_permission_cap_sys_admin"
+        .NotADrive(_) => "not_a_drive"
+        .Unsupported(_) => "unsupported"
+        .Timeout => "timeout"
+        .Gone => "gone"
+        .Transport(_) => "transport_error"
+        .Device(_) => "device_error"
+        .Malformed(_) => "malformed"
+        .System(_) => "system_error"
+    }
+}

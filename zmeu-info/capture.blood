@@ -1,0 +1,35 @@
+/// Writes captures. The only file of this repository that writes anything, and only new files in a directory that the
+/// user names.
+namespace zmeu_info
+
+priv fn is_live_path(path: str) -> bool {
+    for root in ["/dev", "/proc", "/sys"] { if path == root || path.starts_with("$root/") { return true } }
+    false
+}
+
+priv fn io_fault(path: str, e: std.sys.IoError) -> Fault { fault("$path: ${e.kind.message()}") }
+
+/// Makes the directory if it is not there. Called before the drive is asked, so that a bad path is known at once.
+pub fn prepare(dir: str) -> str needs { std.sys.Fs } fails { Fault } {
+    if is_live_path(dir) { fail fault("$dir: captures are not written under /dev, /proc or /sys") }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io_fault(dir, e) }
+    let real = std.sys.Fs.resolve(dir) catch { e => fail io_fault(dir, e) }
+    if is_live_path(real) { fail fault("$dir: captures are not written under /dev, /proc or /sys") }
+    real
+}
+
+/// Writes one fixture for each answer, and returns the file names. Never replaces a file.
+pub fn save(dir: str, list: Vec<zmeu.capture.Capture>, kind: zmeu.capture.Kind) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let paths: Vec<str> = []
+    for c in list { paths.push("$dir/${c.query.name()}.hex") }
+    for p in paths {
+        if std.sys.Fs.exists(p) catch { e => fail io_fault(p, e) } { fail fault("$p: already there; name an empty directory") }
+    }
+    let model = zmeu.capture.model(list)
+    let who = if model.is_empty() { "unnamed drive" } else { model }
+    for i in 0..list.len() {
+        let text = zmeu.capture.fixture(list[i], kind, "$who, zmeu-info $VERSION, ${list[i].query.name()}")
+        std.sys.Fs.write(paths[i], std.bytes.of_str(text)) catch { e => fail io_fault(paths[i], e) }
+    }
+    paths
+}

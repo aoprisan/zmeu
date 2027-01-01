@@ -75,6 +75,23 @@ test "only NVMe controllers and SCSI generic devices among the character devices
     for name in ["nvme", "sg", "nvme0n1", "st0", "nst0", "watchdog", "sg0x", "tty1", "nvme-fabrics", "sgx_enclave", ""] { assert !is_drive_node(name) }
 }
 
+test "a driver gets only its own ioctls" {
+    let disk = driver_of("sda", 0x61b0)?
+    let space = driver_of("nvme0n1", 0x61b0)?
+    let sg = driver_of("sg0", 0x21b0)?
+    let controller = driver_of("nvme0", 0x2180)?
+    assert disk is .Disk && space is .NvmeNamespace && sg is .ScsiGeneric && controller is .NvmeController
+    let inquiry = command.build(.ScsiInquiry)
+    let identify = command.build(.NvmeIdentifyController)
+    let bytes = command.build(.BlockBytes)
+    assert takes(disk, inquiry) && !takes(disk, identify) && takes(disk, bytes)
+    assert !takes(space, inquiry) && takes(space, identify) && takes(space, bytes)
+    assert takes(sg, inquiry) && !takes(sg, identify) && !takes(sg, bytes)
+    assert !takes(controller, inquiry) && takes(controller, identify) && !takes(controller, bytes)
+    for name in ["st0", "watchdog", "tty1", "sda"] { assert (try driver_of(name, 0x2180)) == .Err(.FileKind) }
+    assert (try driver_of("nvme0", 0x8180)) == .Err(.FileKind)
+}
+
 // Nothing here opens a device: the checks refuse each path before that.
 test "files that are not drives are never opened" {
     provide { Sys, std.sys.SystemFs, std.sys.SystemEnv } {
@@ -98,7 +115,7 @@ test "the kernel takes the structs, and refuses a file that is no drive" {
         let file = dir.join("file")?
         std.sys.Fs.write(file, [1, 2, 3])?
         // Below the check of the file type, to reach the ioctls.
-        let fd = open_read_only(file)?
+        let fd = open_read_only(Node { path: file.clone(), name: "file", driver: .Disk })?
         let wrong: u64 = 0
         for q in Query.all() {
             let r = match command.build(q) {

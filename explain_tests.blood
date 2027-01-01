@@ -1,0 +1,20 @@
+namespace zmeu
+
+priv fn text_of(q: Query, act: Act) -> str {
+    provide { Drive.Fake([Step { query: q, act: act.clone() }], .None) } {
+        match try ask(q, 1000) {
+            .Ok(_) => "ok"
+            .Err(e) => "${e.name()}: ${e.explain()}"
+        }
+    }
+}
+
+test "errors in words" {
+    assert text_of(.AtaSmartData, .NoPassThrough) == "unsupported: unsupported: the drive or its bridge refused the command (sense 20h/00h)"
+    assert text_of(.AtaSmartData, .Fail(Errno { code: 1 })) == "no_permission_cap_sys_rawio: Linux lets only a process with CAP_SYS_RAWIO send this command, also if it can read the device"
+    assert text_of(.ScsiReadCapacity16, .CheckCondition { sense: samples.sense(2, 0x3a, 1), data: [] }) == "device_error: device error: SCSI status 02h, sense key NotReady, code 3ah/01h"
+    assert text_of(.NvmeSmartLog, .Raw(Reply { data: [], sense: [], status: .Nvme { code: 0x4109 } })) == "unsupported: unsupported: the controller refused the command (status type 1, code 09h)"
+    assert text_of(.ScsiUnitSerial, .Good([0, 0x83, 0, 0])) == "malformed: malformed answer: byte 1 should be 128, is 131"
+    assert text_of(.ScsiInquiry, .Vanish) == "gone: the device is gone"
+    assert text_of(.ScsiInquiry, .Fail(Errno { code: 12 })).starts_with("system_error: system error 12: ")
+}

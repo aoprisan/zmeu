@@ -218,32 +218,56 @@ priv const TYPE_MASK: u16 = 0xf000
 priv const TYPE_BLOCK: u16 = 0x6000
 priv const TYPE_CHARACTER: u16 = 0x2000
 
-/// Follows links and checks what the file is, all before it is opened. Returns the path of the device itself.
-priv fn resolve_drive(path: str) -> str needs { std.sys.Fs } fails { Error } {
+/// What a device file leads to. It decides which ioctls are sent: a driver never gets one that is not its own.
+@derive(Copy, Eq, Show)
+priv enum Driver { NvmeController, NvmeNamespace, ScsiGeneric, Disk }
+
+/// What kind of drive a file in `/dev` is, by its type and name.
+priv fn driver_of(name: str, mode: u16) -> Driver fails { NotDrive } {
+    match mode & TYPE_MASK {
+        TYPE_BLOCK => if name.starts_with("nvme") { .NvmeNamespace } else { .Disk }
+        TYPE_CHARACTER if is_drive_node(name) => if name.starts_with("nvme") { .NvmeController } else { .ScsiGeneric }
+        _ => fail .FileKind
+    }
+}
+
+/// Whether to send the command at all.
+priv fn takes(d: Driver, c: command.Command) -> bool {
+    match c {
+        .Nvme(_) => d is .NvmeController || d is .NvmeNamespace
+        .Scsi(_) => d is .ScsiGeneric || d is .Disk
+        .Block(_) => d is .NvmeNamespace || d is .Disk
+    }
+}
+
+@derive(Eq, Show)
+priv struct Node { path: str, name: str, driver: Driver }
+
+/// Follows links and checks what the file is, all before it is opened.
+priv fn resolve_drive(path: str) -> Node needs { std.sys.Fs } fails { Error } {
     let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
     let st = std.sys.Fs.stat(real) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
     let name = base_name(real)
-    match st.mode & TYPE_MASK {
-        TYPE_BLOCK => {
-            if std.sys.Fs.exists("/sys/class/block/$name/partition") ?? false { fail .NotADrive(.Partition) }
-        }
-        TYPE_CHARACTER => if !is_drive_node(name) { fail .NotADrive(.FileKind) }
-        _ => fail .NotADrive(.FileKind)
+    let driver = driver_of(name, st.mode) catch { why => fail .NotADrive(why) }
+    if real != "/dev/$name" { fail .NotADrive(.Elsewhere) }
+    if driver is .NvmeNamespace || driver is .Disk {
+        if std.sys.Fs.exists("/sys/class/block/$name/partition") ?? false { fail .NotADrive(.Partition) }
+        if std.sys.Fs.exists("/sys/class/block/$name/dm") ?? false { fail .NotADrive(.Mapped) }
     }
-    real
+    Node { path: real, name, driver }
 }
 
 /// The namespace ID that Linux gives for an NVMe block device. The number in its name is another one.
-priv fn read_nsid(real: str) -> Option<Nsid> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("/sys/class/block/${base_name(real)}/nsid") ?? { return .None }
+priv fn read_nsid(node: Node) -> Option<Nsid> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/sys/class/block/${node.name}/nsid") ?? { return .None }
     let n = std.num.parse_u64(text.trim()) ?? { return .None }
     if n > 0xffff_ffff { return .None }
     Nsid.check(n.to_u32())
 }
 
-priv fn open_read_only(real: str) -> i32 needs { Sys } fails { Error } {
+priv fn open_read_only(node: Node) -> i32 needs { Sys } fails { Error } {
     provide { std.mem.Arena } {
-        let name = std.ffi.CStr.from_str(real) catch { std.Malformed { .. } => fail .System(Errno { code: 2 }) }
+        let name = std.ffi.CStr.from_str(node.path) catch { std.Malformed { .. } => fail .System(Errno { code: 2 }) }
         Sys.open(name, OPEN_FLAGS) catch {
             e => match e.code {
                 EPERM | EACCES => fail .NoPermission(.ReadDevice)
@@ -260,13 +284,15 @@ priv fn shut(fd: i32) needs { Sys } { let _ = Sys.close(fd) catch { e => e.code 
 /// or a SCSI generic device such as `/dev/sg0`. Opened for reading only, and closed at the end of `provide`.
 /// The program has to provide `zmeu.Sys` and `std.sys.Fs` beside it.
 pub layer Drive.Linux(path: str): Drive needs { Sys, std.sys.Fs } fails { Error } {
-    let real: str = resolve_drive(path)?
-    let opened: Option<Nsid> = read_nsid(real)
-    let fd: i32 = open_read_only(real)?
+    let node: Node = resolve_drive(path)?
+    let opened: Option<Nsid> = read_nsid(node)
+    let fd: i32 = open_read_only(node)?
     defer shut(fd)
 
     fn send(query: Query, timeout: Timeout) -> Reply fails { Errno } {
-        match command.build(query) {
+        let c = command.build(query)
+        if !takes(node.driver, c) { fail Errno { code: ENOTTY } }
+        match c {
             .Scsi(c) => run_scsi(fd, c, timeout)?
             .Nvme(c) => run_nvme(fd, c, timeout)?
             .Block(b) => run_block(fd, b)?

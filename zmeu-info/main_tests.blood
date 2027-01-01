@@ -1,0 +1,65 @@
+namespace zmeu_info
+
+priv fn why(args: Vec<str>) -> str {
+    match try parse(args) {
+        .Ok(_) => "ok"
+        .Err(f) => f.msg.clone()
+    }
+}
+
+test "options" {
+    let o = parse(["--json", "--namespace", "7", "--timeout", "5", "--capture", "out", "--keep-identifiers", "--emulated", "/dev/x"])?
+    assert o.device == "/dev/x" && o.json && o.timeout.to_u64() == 5000 && o.capture == .Some("out") && o.keep && o.kind is .Emulated
+    assert o.space is .Some(n) && n.to_u64() == 7
+    let plain = parse(["x"])?
+    assert !plain.json && plain.timeout.to_u64() == 30000 && plain.kind is .Capture && !plain.keep
+    assert parse(["--help"])?.help
+}
+
+test "wrong options" {
+    assert why([]) == "no device named"
+    assert why(["a", "b"]) == "only one device at a time"
+    assert why(["--write", "a"]) == "unknown option: --write"
+    assert why(["a", "--timeout"]) == "--timeout needs a value"
+    for bad in ["0", "601", "x", "-1", "99999999999999999999999"] { assert why(["--timeout", bad.clone(), "a"]).starts_with("--timeout: ") }
+    for bad in ["0", "4294967295"] { assert why(["--namespace", bad.clone(), "a"]).starts_with("--namespace: ") }
+    assert why(["--emulated", "a"]) == "--keep-identifiers and --emulated go with --capture"
+}
+
+priv fn drive() -> Vec<zmeu.Step> {
+    let serial: Vec<u8> = [0, 0x80, 0, 11]
+    for b in std.bytes.of_str("SERIAL-1234") { serial.push(b) }
+    let inquiry: Vec<u8> = Vec.filled(36, ' ')
+    let head: Vec<u8> = [0, 0, 6, 2, 31, 0, 0, 0]
+    for i in 0..8 { inquiry[i] = head[i] }
+    let name = std.bytes.of_str("MADE-UP DISK")
+    for i in 0..name.len() { inquiry[16 + i] = name[i] }
+    [
+        zmeu.Step { query: .ScsiInquiry, act: .Good(inquiry) }
+        zmeu.Step { query: .ScsiSupportedPages, act: .Good([0, 0, 0, 2, 0, 0x80]) }
+        zmeu.Step { query: .ScsiUnitSerial, act: .Good(serial) }
+        zmeu.Step { query: .BlockBytes, act: .Good([0, 0, 16, 0, 0, 0, 0, 0]) }
+    ]
+}
+
+test "a capture, and never over another one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, zmeu.Drive.Fake(drive(), .None) } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let to = dir.join("new/one")?
+        let (text, answered) = run(parse(["--json", "--capture", to.clone(), "/dev/x"])?)?
+        assert answered && text.contains("\"device\":\"/dev/x\"") && text.contains("SERIAL-1234")
+        let saved = std.sys.Fs.read_text("$to/scsi-vpd-unit-serial.hex")?
+        assert saved == "zgriptor-fixture 1\nkind: capture\nstructure: scsi vpd 80h\nsource: MADE-UP DISK, zmeu-info 0.1.0, scsi-vpd-unit-serial\nredacted: serial number\nsize: 15\n\n0000: 00 80 00 0b 58 58 58 58 58 58 58 58 58 58 58\n"
+        assert (try run(parse(["--capture", to.clone(), "/dev/x"])?)) is .Err(f) && f.msg.contains("already there")
+        for bad in ["/dev/zmeu-test", "/proc/zmeu-test", "/sys"] { assert (try prepare(bad)) is .Err(f) && f.msg.contains("not written under") }
+    }
+}
+
+test "a report in words" {
+    provide { std.sys.SystemFs, zmeu.Drive.Fake(drive(), .None) } {
+        let (text, _) = run(parse(["/dev/x"])?)?
+        assert text.contains("device: /dev/x\nlinux:\n  capacity_bytes: 1048576\n  logical_block_bytes: (not reported)\n")
+        assert text.contains("    query: scsi-read-capacity-16\n    reason: unsupported\n    detail: unsupported: the driver does not know this request\n")
+    }
+}

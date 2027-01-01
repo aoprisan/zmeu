@@ -1,0 +1,35 @@
+namespace zmeu_info
+
+priv fn linux_value(mut d: Doc, key: str, v: Option<u64>) {
+    match v {
+        .Some(n) => d.add(key, .Reported, .Leaf, .Big("$n"))
+        .None => d.missing(key, .NotReported)
+    }
+}
+
+/// Everything one survey found, and why the rest is missing.
+pub fn report(device: str, s: zmeu.facts.Survey) -> Doc {
+    let d = Doc.new()
+    d.text("device", device)
+    d.open("linux")
+    linux_value(mut d, "capacity_bytes", s.block_bytes)
+    linux_value(mut d, "logical_block_bytes", s.block_logical)
+    linux_value(mut d, "physical_block_bytes", s.block_physical)
+    d.close()
+    d.open("drive")
+    dump_facts(mut d, s.facts)
+    d.close()
+    d.list("answered")
+    for a in s.answers { d.text("", a.query.name()) }
+    d.close()
+    d.list("missing")
+    for m in s.missing {
+        d.open("")
+        d.text("query", m.query.name())
+        d.text("reason", m.why.name())
+        d.text("detail", m.why.explain())
+        d.close()
+    }
+    d.close()
+    d
+}

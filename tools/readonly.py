@@ -119,7 +119,7 @@ def check(root):
     got = re.findall(r'= "(\w+)"$', blood["linux.blood"], re.M)
     if sorted(set(got)) != sorted(SYMBOLS):
         bad.append(f"linux.blood: C functions {got}")
-    send = re.findall(r"match command\.build\((\w+)\)", text)
+    send = re.findall(r"command\.build\((\w+)\)", text)
     if send != ["query"]:
         bad.append("linux.blood: a command that does not come from a Query")
     want = "symbols: [" + ", ".join(f'"{s}"' for s in SYMBOLS) + "]"
@@ -141,7 +141,7 @@ def check(root):
             bad.append(f"{name}: builds a command")
         for m in re.finditer(r"\bFs\.(\w+)", text):
             reads = {"resolve", "stat", "exists", "read_text", "read"}
-            if m[1] not in reads and not (name == "zmeu-info/capture.blood" and m[1] in {"create_dir_all", "write"}):
+            if m[1] not in reads and not (name == "zmeu-info/capture.blood" and m[1] in {"make_dir_all", "write"}):
                 bad.append(f"{name}: Fs.{m[1]}")
     return bad
 
@@ -163,7 +163,7 @@ BREAKS = [
     ("linux.blood", "i32 = FROM_DEVICE", "i32 = -2"),
     ("linux.blood", "IOCTL_BLOCK_LOGICAL: u64 = 0x1268", "IOCTL_BLOCK_LOGICAL: u64 = 0x1267"),
     ("linux.blood", '= "close"', '= "write"'),
-    ("linux.blood", "match command.build(query)", "match anything(query)"),
+    ("linux.blood", "let c = command.build(query)", "let c = anything(query)"),
     ("package.blood", '"memcpy"]', '"memcpy", "write"]'),
     ("drive.blood", "namespace zmeu\n", "namespace zmeu\nextern service Other {}\n"),
     ("drive.blood", "namespace zmeu\n", "namespace zmeu\npriv fn f() needs { std.sys.Fs } { std.sys.Fs.write(\"\", []) }\n"),

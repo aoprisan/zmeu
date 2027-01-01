@@ -1,0 +1,197 @@
+/// The output tree, and its two renderings: indented text and JSON. Taken from `zgriptor-dump`.
+namespace zmeu_info
+
+@derive(Eq, Show)
+pub enum Cell {
+    /// At most 32 bits, so that every JSON reader keeps it exact.
+    Num(u64)
+    /// A wider integer: a string of decimal digits in JSON.
+    Big(str)
+    Text(str)
+    Flag(bool)
+}
+
+/// What a field says about itself. In JSON a field other than `Plain` is an object with a `state`.
+@derive(Copy, Eq, Show)
+pub enum Mark { Plain, Reported, NotReported, Unsupported }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Leaf, Object, List }
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub depth: u64
+    pub key: str
+    pub mark: Mark
+    pub shape: Shape
+    pub cell: Cell
+}
+
+@derive(Eq, Show)
+pub struct Doc {
+    pub entries: Vec<Entry>
+    pub depth: u64
+}
+
+pub fn Doc.new() -> Doc { Doc { entries: [], depth: 0 } }
+
+pub fn Doc.add(mut d: Doc, key: str, mark: Mark, shape: Shape, move cell: Cell) {
+    d.entries.push(Entry { depth: d.depth, key: key.clone(), mark, shape, cell })
+}
+
+pub fn Doc.leaf(mut d: Doc, key: str, move cell: Cell) { d.add(key, .Plain, .Leaf, move cell) }
+
+pub fn Doc.num(mut d: Doc, key: str, n: u64) { d.leaf(key, .Num(n)) }
+
+pub fn Doc.text(mut d: Doc, key: str, s: str) { d.leaf(key, .Text(s.clone())) }
+
+pub fn Doc.big(mut d: Doc, key: str, digits: str) { d.leaf(key, .Big(digits.clone())) }
+
+pub fn Doc.flag(mut d: Doc, key: str, yes: bool) { d.leaf(key, .Flag(yes)) }
+
+pub fn Doc.open(mut d: Doc, key: str) {
+    d.add(key, .Plain, .Object, .Flag(false))
+    d.depth += 1
+}
+
+pub fn Doc.list(mut d: Doc, key: str) {
+    d.add(key, .Plain, .List, .Flag(false))
+    d.depth += 1
+}
+
+/// Opens an object for a reported value that has fields of its own.
+pub fn Doc.open_reported(mut d: Doc, key: str) {
+    d.add(key, .Reported, .Object, .Flag(false))
+    d.depth += 1
+}
+
+pub fn Doc.close(mut d: Doc) { d.depth -= 1 }
+
+/// A field that has no value, for one of the two reasons.
+pub fn Doc.missing(mut d: Doc, key: str, mark: Mark) { d.add(key, mark, .Leaf, .Flag(false)) }
+
+pub fn Doc.reported<T>(mut d: Doc, key: str, r: zgriptor.Reported<T>, show: fn(T) -> Cell) {
+    match r {
+        .Value(v) => d.add(key, .Reported, .Leaf, show(v))
+        .NotReported => d.missing(key, .NotReported)
+        .Unsupported => d.missing(key, .Unsupported)
+    }
+}
+
+/// Text that is not printable is given as hex, marked as such.
+pub fn raw_text(t: zgriptor.RawText) -> Cell {
+    match t.text() {
+        .Some(s) => .Text(s)
+        .None => .Text("hex:${std.enc.hex_str(t.raw)}")
+    }
+}
+
+/// `InProgress` to `in_progress`.
+priv fn snake(s: str) -> str {
+    let out = ""
+    let last_lower = false
+    for b in std.bytes.of_str(s) {
+        let upper = b >= 'A' && b <= 'Z'
+        if upper && last_lower { out.push("_") }
+        out.push(std.text.from_utf8_lossy([if upper { b + 32 } else { b }]))
+        last_lower = !upper
+    }
+    out
+}
+
+/// A stable name for an enum value, from its `Show` text: `T.InProgress` gives `in_progress`
+/// and `T.Unknown { 0: 5 }` gives `unknown(5)`.
+pub fn tag(shown: str) -> str {
+    let bytes = std.bytes.of_str(shown)
+    let start: u64 = 0
+    let end = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == '.' && start == 0 { start = i + 1 }
+        if bytes[i] == ' ' {
+            end = i
+            break
+        }
+    }
+    let name = snake(std.text.from_utf8_lossy(bytes[start..end]))
+    // The payload, without "{ 0: " and " }".
+    if end + 7 >= bytes.len() { return name }
+    "$name(${std.text.from_utf8_lossy(bytes[end + 6..bytes.len() - 2])})"
+}
+
+priv fn cell_text(c: Cell) -> str {
+    match c {
+        .Num(n) => "$n"
+        .Big(s) => s.clone()
+        .Text(s) => s.clone()
+        .Flag(yes) => if yes { "yes" } else { "no" }
+    }
+}
+
+priv fn cell_json(c: Cell) -> str {
+    match c {
+        .Num(n) => "$n"
+        .Big(s) => std.json.encode(s)
+        .Text(s) => std.json.encode(s)
+        .Flag(yes) => if yes { "true" } else { "false" }
+    }
+}
+
+pub fn Doc.to_text(d: Doc) -> str {
+    let out = ""
+    for e in d.entries {
+        for _ in 0..e.depth { out.push("  ") }
+        let label = if e.key.is_empty() { "-" } else { "${e.key}:" }
+        out.push(label)
+        if e.shape is .Leaf {
+            out.push(match e.mark {
+                .Plain | .Reported => " ${cell_text(e.cell)}"
+                .NotReported => " (not reported)"
+                .Unsupported => " (unsupported)"
+            })
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Writes the entries at `depth` from `at` on, and leaves `at` after them.
+priv fn write_level(d: Doc, mut at: u64, depth: u64, keyed: bool, mut out: str) {
+    let first = true
+    while at < d.entries.len() && d.entries[at].depth == depth {
+        let e = d.entries[at].clone()
+        at += 1
+        if !first { out.push(",") }
+        first = false
+        if keyed { out.push("${std.json.encode(e.key)}:") }
+        match e.mark {
+            .NotReported => out.push("{\"state\":\"not_reported\"}")
+            .Unsupported => out.push("{\"state\":\"unsupported\"}")
+            .Plain | .Reported => {
+                if e.mark is .Reported { out.push("{\"state\":\"reported\",\"value\":") }
+                match e.shape {
+                    .Leaf => out.push(cell_json(e.cell))
+                    .Object => {
+                        out.push("{")
+                        write_level(d, mut at, depth + 1, true, mut out)
+                        out.push("}")
+                    }
+                    .List => {
+                        out.push("[")
+                        write_level(d, mut at, depth + 1, false, mut out)
+                        out.push("]")
+                    }
+                }
+                if e.mark is .Reported { out.push("}") }
+            }
+        }
+    }
+}
+
+/// One JSON object on one line.
+pub fn Doc.to_json(d: Doc) -> str {
+    let out = "{"
+    let at: u64 = 0
+    write_level(d, mut at, 0, true, mut out)
+    out.push("}\n")
+    out
+}

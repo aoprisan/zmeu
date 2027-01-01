@@ -1,0 +1,121 @@
+/// Prints `zgriptor.DriveFacts`. Taken from `zgriptor-dump`, so both programs give the same names.
+namespace zmeu_info
+
+/// Hexadecimal with its width, for fields that are bit patterns.
+priv fn hex(n: u64, digits: u64) -> str {
+    let raw: Vec<u8> = []
+    for i in 0..digits / 2 { raw.push((n >> (digits * 4 - 8 - i * 8) & 0xff).to_u8()) }
+    "0x${std.enc.hex_str(raw)}"
+}
+
+priv fn yes_no(yes: bool) -> Cell { .Flag(yes) }
+
+priv fn dump_ids(mut d: Doc, key: str, ids: Vec<u8>) {
+    d.list(key)
+    for id in ids { d.num("", id.to_u64()) }
+    d.close()
+}
+
+priv fn dump_health(mut d: Doc, h: zgriptor.Health) {
+    match h {
+        .CriticalWarning(b) => d.text("critical_warning", hex(b.to_u64(), 2))
+        .PercentageUsed(n) => d.num("percentage_used", n.to_u64())
+        .AvailableSpare { percent, threshold } => {
+            d.num("available_spare_percent", percent.to_u64())
+            d.num("spare_threshold_percent", threshold.to_u64())
+        }
+        .TemperatureKelvin(n) => d.num("temperature_kelvin", n.to_u64())
+        .MediaErrors(n) => d.big("media_errors", "$n")
+        .PowerOnHours(n) => d.big("power_on_hours", "$n")
+        .SmartAttributes { compared, failing_now, failed_in_past } => {
+            d.num("attributes_compared", compared)
+            dump_ids(mut d, "failing_now", failing_now)
+            dump_ids(mut d, "failed_in_past", failed_in_past)
+        }
+    }
+}
+
+/// One list of facts. Each entry is an object with the source and the value.
+priv fn facts<T>(mut d: Doc, key: str, list: Vec<zgriptor.Fact<T>>, show: fn(T) -> Cell) {
+    d.list(key)
+    for f in list {
+        d.open("")
+        d.text("source", tag("${f.source}"))
+        d.reported("value", f.value, show)
+        d.close()
+    }
+    d.close()
+}
+
+pub fn dump_facts(mut d: Doc, f: zgriptor.DriveFacts) {
+    facts(mut d, "model", f.model, { t => raw_text(t) })
+    facts(mut d, "serial", f.serial, { t => raw_text(t) })
+    facts(mut d, "firmware", f.firmware, { t => raw_text(t) })
+    facts(mut d, "identifiers", f.identifiers, { i => .Text("${tag("${i.kind}")}:${std.enc.hex_str(i.bytes)}") })
+    facts(mut d, "capacity_bytes", f.capacity_bytes, { n => .Big("$n") })
+    facts(mut d, "namespace_capacity_bytes", f.namespace_capacity_bytes, { n => .Big("$n") })
+    facts(mut d, "total_nvm_bytes", f.total_nvm_bytes, { n => .Big("$n") })
+    facts(mut d, "logical_block_bytes", f.logical_block_bytes, { n => .Big("$n") })
+    facts(mut d, "media", f.media, { m =>
+        match m {
+            .NonRotating => .Text("non_rotating")
+            .Rotating { rpm } => .Text("rotating($rpm)")
+            .Unknown(n) => .Text("unknown($n)")
+        }
+    })
+    d.list("health")
+    for h in f.health {
+        d.open("")
+        d.text("source", tag("${h.source}"))
+        if h.value is .Value(v) { dump_health(mut d, v) }
+        d.close()
+    }
+    d.close()
+    d.list("lock")
+    for l in f.lock {
+        d.open("")
+        d.text("source", tag("${l.source}"))
+        match l.value {
+            .Value(s) => {
+                d.open_reported("value")
+                d.flag("enabled", s.enabled)
+                d.flag("locked", s.locked)
+                d.flag("frozen", s.frozen)
+                d.flag("count_expired", s.count_expired)
+                d.close()
+            }
+            .NotReported => d.missing("value", .NotReported)
+            .Unsupported => d.missing("value", .Unsupported)
+        }
+        d.close()
+    }
+    d.close()
+    d.list("erase")
+    for e in f.erase {
+        d.open("")
+        d.text("source", tag("${e.source}"))
+        d.text("method", tag("${e.method}"))
+        d.text("support", tag("${e.support}"))
+        d.close()
+    }
+    d.close()
+    facts(mut d, "last_sanitize", f.last_sanitize, { s => .Text(tag("$s")) })
+    facts(mut d, "last_sanitize_method", f.last_sanitize_method, { m => .Text(tag("$m")) })
+    facts(mut d, "checksum_valid", f.checksum_valid, { b => yes_no(b) })
+    d.list("conflicts")
+    for c in f.conflicts() {
+        d.open("")
+        d.text("rule", tag("${c.rule}"))
+        dump_claim(mut d, "left", c.left)
+        dump_claim(mut d, "right", c.right)
+        d.close()
+    }
+    d.close()
+}
+
+priv fn dump_claim(mut d: Doc, key: str, c: zgriptor.Claim) {
+    d.open(key)
+    d.text("source", tag("${c.source}"))
+    d.text("says", c.says)
+    d.close()
+}

@@ -1,0 +1,148 @@
+namespace zmeu.facts
+
+priv fn good(q: zmeu.Query, data: Vec<u8>) -> zmeu.Step { zmeu.Step { query: q, act: .Good(data.clone()) } }
+
+priv fn run(script: Vec<zmeu.Step>, opened: Option<zmeu.Nsid>, space: Option<zmeu.Nsid>) -> Result<Survey, zmeu.Error> {
+    provide { zmeu.Drive.Fake(script.clone(), opened) } { try survey(space, 1000) }
+}
+
+priv fn why(s: Survey, q: zmeu.Query) -> Option<Why> {
+    for m in s.missing { if m.query == q { return .Some(m.why.clone()) } }
+    .None
+}
+
+/// A SATA disk behind a SAT layer.
+priv fn disk() -> Vec<zmeu.Step> {
+    [
+        good(.ScsiInquiry, zmeu.samples.inquiry(0, "ATA"))
+        good(.ScsiSupportedPages, zmeu.samples.page(0, [0, 0x80, 0x83, 0xb1]))
+        good(.ScsiUnitSerial, zmeu.samples.page(0x80, std.bytes.of_str("SERIAL-1234")))
+        good(.ScsiDeviceIdentification(.Usual), zmeu.samples.page(0x83, [1, 3, 0, 8, 0x50, 1, 2, 3, 4, 5, 6, 7]))
+        good(.ScsiBlockCharacteristics, zmeu.samples.characteristics())
+        good(.ScsiReadCapacity16, zmeu.samples.capacity())
+        good(.AtaIdentifyDevice, zmeu.samples.ata_identify())
+        good(.AtaSmartData, zmeu.samples.ata_smart())
+        good(.AtaSmartThresholds, zmeu.samples.ata_smart())
+        good(.BlockBytes, zmeu.samples.number(2097152))
+        good(.BlockLogicalSize, zmeu.samples.number(512))
+        good(.BlockPhysicalSize, zmeu.samples.number(4096))
+    ]
+}
+
+priv fn with(move script: Vec<zmeu.Step>, q: zmeu.Query, act: zmeu.Act) -> Vec<zmeu.Step> {
+    let out: Vec<zmeu.Step> = []
+    for s in script { out.push(if s.query == q { zmeu.Step { query: q, act: act.clone() } } else { s.clone() }) }
+    out
+}
+
+test "a SATA disk" {
+    let s = run(disk(), .None, .None)?
+    assert s.missing.is_empty() && s.answers.len() == 12
+    assert s.facts.serial.len() == 2 && s.facts.capacity_bytes.len() == 2 && s.facts.identifiers.len() == 2
+    assert s.facts.conflicts().is_empty()
+    assert s.block_bytes == .Some(2097152) && s.block_logical == .Some(512) && s.block_physical == .Some(4096)
+}
+
+test "one failure does not stop the others" {
+    for q in [zmeu.Query.ScsiUnitSerial, .ScsiDeviceIdentification(.Usual), .ScsiBlockCharacteristics, .ScsiReadCapacity16, .AtaSmartData, .BlockBytes] {
+        for act in [zmeu.Act.Timeout, .Short { data: [0, 0], keep: 1 }] {
+            let s = run(with(disk(), q, act), .None, .None)?
+            assert s.answers.len() == 11 && s.missing.len() == 1 && why(s, q) is .Some(.Failed(_))
+        }
+    }
+}
+
+test "a bridge without pass-through" {
+    let s = run(with(disk(), .AtaIdentifyDevice, .NoPassThrough), .None, .None)?
+    assert why(s, .AtaIdentifyDevice) is .Some(.Failed(.Unsupported(.IllegalRequest { .. })))
+    assert why(s, .AtaSmartData) == .Some(.NoIdentity) && why(s, .AtaSmartThresholds) == .Some(.NoIdentity)
+    assert s.answers.len() == 9 && s.facts.capacity_bytes.len() == 1
+}
+
+test "SMART turned off is not asked" {
+    let id = zmeu.samples.ata_identify()
+    zmeu.samples.set_word(mut id, 85, 0)
+    zmeu.samples.seal(mut id)
+    let s = run(with(disk(), .AtaIdentifyDevice, .Good(id)), .None, .None)?
+    assert why(s, .AtaSmartData) == .Some(.Smart(.Disabled)) && s.answers.len() == 10
+}
+
+test "pages are asked only if they are listed" {
+    let s = run(with(disk(), .ScsiSupportedPages, .Good(zmeu.samples.page(0, [0, 0x80]))), .None, .None)?
+    assert why(s, .ScsiDeviceIdentification(.Usual)) == .Some(.NotListed) && why(s, .ScsiBlockCharacteristics) == .Some(.NotListed)
+    let none = run(with(disk(), .ScsiSupportedPages, .Timeout), .None, .None)?
+    assert why(none, .ScsiUnitSerial) == .Some(.NoPageList) && none.facts.capacity_bytes.len() == 2
+}
+
+test "a long page 83h is asked again with more room" {
+    let body: Vec<u8> = []
+    for i in 0..30 { for b in [1u8, 3, 0, 8, 0x50, 1, 2, 3, 4, 5, 6, i.to_u8()] { body.push(b) } }
+    let long = zmeu.samples.page(0x83, body)
+    let script = with(disk(), .ScsiDeviceIdentification(.Usual), .Good(long.clone()))
+    script.push(good(.ScsiDeviceIdentification(.Large), long))
+    let s = run(script, .None, .None)?
+    assert s.missing.is_empty() && s.facts.identifiers.len() == 31
+}
+
+test "other device types" {
+    let cd = with(disk(), .ScsiInquiry, .Good(zmeu.samples.inquiry(5, "MAKER")))
+    cd.push(good(.AtaIdentifyPacketDevice, zmeu.samples.ata_packet()))
+    let s = run(cd, .None, .None)?
+    assert why(s, .ScsiReadCapacity16) == .Some(.NotForType(5)) && why(s, .AtaIdentifyPacketDevice) is .None
+    let box = run(with(disk(), .ScsiInquiry, .Good(zmeu.samples.inquiry(13, "MAKER"))), .None, .None)?
+    assert why(box, .AtaIdentifyDevice) == .Some(.NotForType(13))
+    let broken = run(with(disk(), .ScsiInquiry, .Timeout), .None, .None)?
+    assert why(broken, .ScsiReadCapacity16) == .Some(.NoIdentity) && why(broken, .ScsiUnitSerial) is .None
+}
+
+priv fn nvme(sanitize: u8) -> Vec<zmeu.Step> {
+    let c = zmeu.samples.nvme_controller()
+    c[328] = sanitize
+    [
+        good(.NvmeIdentifyController, c)
+        good(.NvmeIdentifyNamespace(7), zmeu.samples.nvme_namespace())
+        good(.NvmeSmartLog, zmeu.samples.nvme_smart())
+        good(.NvmeSanitizeStatus, Vec.filled(512, 0))
+        good(.BlockBytes, zmeu.samples.number(2097152))
+        good(.BlockLogicalSize, zmeu.samples.number(512))
+        good(.BlockPhysicalSize, zmeu.samples.number(512))
+    ]
+}
+
+test "an NVMe drive" {
+    let s = run(nvme(1), .Some(7), .None)?
+    assert s.missing.is_empty() && s.answers.len() == 7 && s.facts.last_sanitize.len() == 1
+    // Without the Sanitize command, its log is not asked for.
+    let plain = run(nvme(0), .Some(7), .None)?
+    assert why(plain, .NvmeSanitizeStatus) == .Some(.NoSanitize) && plain.answers.len() == 6
+    // A controller has no namespace of its own, but one can be named.
+    assert why(run(nvme(1), .None, .None)?, .NvmeIdentifyNamespace(1)) == .Some(.NoNamespace)
+    assert run(nvme(1), .None, .Some(7))?.missing.is_empty()
+    // A name wins over the namespace that was opened.
+    assert run(nvme(1), .Some(3), .Some(7))?.missing.is_empty()
+}
+
+test "NVMe without the right to read log pages" {
+    let s = run(with(nvme(1), .NvmeSmartLog, .Fail(zmeu.Errno { code: 13 })), .Some(7), .None)?
+    assert why(s, .NvmeSmartLog) == .Some(.Failed(.NoPermission(.SysAdmin))) && s.answers.len() == 6
+}
+
+test "a device without drive commands" {
+    let script: Vec<zmeu.Step> = [good(.BlockBytes, zmeu.samples.number(512))]
+    assert run(script, .None, .None) is .Err(.NotADrive(.NoCommands))
+}
+
+test "a drive that vanishes" {
+    let s = run(with(disk(), .ScsiReadCapacity16, .Vanish), .None, .None)?
+    assert s.answers.len() == 5 && why(s, .AtaIdentifyDevice) == .Some(.Failed(.Gone)) && why(s, .BlockBytes) == .Some(.Failed(.Gone))
+}
+
+test "garbage from every query never traps" (seed: u64) {
+    for first in zmeu.Query.all() {
+        let script: Vec<zmeu.Step> = []
+        for q in zmeu.Query.all() { script.push(zmeu.Step { query: q, act: .Garbage { seed: seed % 0x1000 + script.len() } }) }
+        let s = run(with(with(disk(), first, .Garbage { seed: seed % 0x1000 }), .ScsiInquiry, .Good(zmeu.samples.inquiry(0, "ATA"))), .None, .None)?
+        assert s.answers.len() + s.missing.len() >= 12
+        let _ = run(script, .Some(7), .None)
+    }
+}
