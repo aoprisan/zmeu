@@ -1,0 +1,71 @@
+name: release
+
+# Builds zmeu-info for a version tag, tests it, and attaches it to the release of that tag. If there is no release yet,
+# it makes one, marked as a pre-release. It never replaces a file that is already attached.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag, such as v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Compare the tag with the version in the source
+        run: |
+          version=${TAG#v}
+          for file in package.blood zmeu-info/package.blood; do
+            grep -qxF "    version: \"$version\"" "$file" || { echo "$file is not version $version" >&2; exit 1; }
+          done
+          grep -qxF "priv const VERSION: str = \"$version\"" zmeu-info/main.blood || { echo "zmeu-info/main.blood is not version $version" >&2; exit 1; }
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends just clang qemu-system-x86 busybox-static cpio zstd nvme-cli smartmontools sg3-utils
+      # The version matches the pin in workspace.blood. The installer checks the archive's
+      # SHA-256 itself; the line below checks the installer.
+      - name: Install Blood 0.0.30
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+          echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  $RUNNER_TEMP/install.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch the packages in package.lock
+        run: blood pkg fetch
+      - name: Check, test, lint, read-only check
+        run: just all
+      # This also builds zmeu-info.out, so the file that is attached is the one that was tested.
+      - name: Build, run in QEMU and compare
+        run: just emulated "$RUNNER_TEMP/emulated"
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir dist
+          cp zmeu-info.out "dist/zmeu-info-$TAG-linux-x86_64"
+          cd dist
+          sha256sum "zmeu-info-$TAG-linux-x86_64" > SHA256SUMS
+          cat SHA256SUMS
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --prerelease --title "zmeu $TAG" \
+            --notes "Tested only on drives that QEMU emulates, unless README.md says otherwise."
+          gh release upload "$TAG" "zmeu-info-$TAG-linux-x86_64" SHA256SUMS

@@ -19,6 +19,8 @@ sudo ./zmeu-info.out --json /dev/nvme0n1
 sudo ./zmeu-info.out --capture my-disk /dev/sda
 ```
 
+[Releases](https://github.com/aoprisan/zmeu/releases) have the program ready for x86-64 Linux with glibc 2.34 or newer.
+
 It takes a whole drive: `/dev/sda`, `/dev/nvme0n1`, `/dev/nvme0` or `/dev/sg0`. Partitions, device mapper volumes and
 anything else are refused before they are opened. `lsblk -d` lists the drives.
 

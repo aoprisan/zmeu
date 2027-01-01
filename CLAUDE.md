@@ -22,7 +22,8 @@ A Blood library for Linux that opens real drives read-only, sends a closed list 
 7. Report facts only. No claim that a drive is erased, healthy or compliant.
 
 Ask the maintainer before widening the command list, adding a C file, or adding a dependency other than `zgriptor` and
-`verify`. Do not publish releases.
+`verify`. Do not publish releases. Pushing a tag `v*` publishes
+one (`.github/workflows/release.yml`), so leave tags to the maintainer.
 
 ## Layout
 
