@@ -7,7 +7,7 @@ Package {
     // `Ffi.symbols` lists every C function that linux.blood may call.
     ffi: Ffi { symbols: ["open", "close", "ioctl", "mmap", "munmap", "memcpy"] }
     deps: [
-        Dep { name: "zgriptor", source: .Git { url: "https://github.com/aoprisan/zgriptor.git", tag: "v0.1.0" }, caps: [] }
+        Dep { name: "zgriptor", source: .Git { url: "https://github.com/aoprisan/zgriptor.git", tag: "v0.1.1" }, caps: [] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

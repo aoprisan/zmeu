@@ -13,10 +13,10 @@ Lock {
     LockedDep {
       name: "zgriptor"
       url: "https://github.com/aoprisan/zgriptor.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "36912d10a622c54354a1e74d1fc985cedc7054d8"
-      hash: "blake3:59a1aab233e45668d9979da3c0ffc4704f9ec6a640dc711eb5dd508fe36e0225"
+      version: "0.1.1"
+      ref: "refs/tags/v0.1.1"
+      commit: "5ebeaa6ba83bfdc15d7a61e85a913ac00405f255"
+      hash: "blake3:48019967ca14a24a6cb48467195ddb51ce99a90fd2b8470ae6a9dd7322d075df"
     }
   ]
 }

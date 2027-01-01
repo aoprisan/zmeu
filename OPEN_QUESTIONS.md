@@ -32,8 +32,3 @@ What is not verified is listed here, and not guessed in the code.
 - A namespace that is not active answers with zeros, and is reported as malformed ("every byte is the same").
 - Devices are recognised by their kernel names in `/dev`. Root can give a file there a wrong name.
 - Vendor SMART attributes are kept in captures. Whether some drive hides an identifier in them is not known.
-
-## For `zgriptor`
-
-- `scsi.Capacity16.decode` wants 32 bytes. Linux sends 16 for every ATA drive, and the rest is reserved. `zmeu.decode_capacity` fills them
-  with zeros, but a capture keeps the 16 bytes as they came, and `zgriptor` refuses that fixture for now.

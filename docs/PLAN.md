@@ -16,7 +16,7 @@ From phase 2 on the code is tested in a virtual machine against `nvme-cli`, `sg3
 
 ## Decisions
 
-- `zgriptor` is pinned to its tag `v0.1.0`; `package.lock` holds the commit.
+- `zgriptor` is pinned to a tag; `package.lock` holds the commit.
 - A library in Blood cannot provide C functions by itself. So `zmeu.Sys` is public for a program to provide, but all
   its functions are private: a program cannot call them.
 - A successful call proves little. One function, `judge`, decides what every reply means, and both the real and the

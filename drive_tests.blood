@@ -44,7 +44,7 @@ test "what comes after a page is not part of it" {
 test "capacity without its reserved end, as Linux sends it for ATA drives" {
     let data = samples.capacity()
     let a = one(.ScsiReadCapacity16, .Short { data: data.clone(), keep: 16 })?
-    assert a.data.len() == 16 && decode_capacity(a.data)? == zgriptor.scsi.Capacity16.decode(data)?
+    assert a.data.len() == 16 && zgriptor.scsi.Capacity16.decode(a.data)? == zgriptor.scsi.Capacity16.decode(data)?
     assert one(.ScsiReadCapacity16, .Short { data, keep: 15 }) == .Err(.Malformed(.Decode(.Short { need: 16, got: 15 })))
 }
 

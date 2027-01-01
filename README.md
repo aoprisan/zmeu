@@ -58,7 +58,7 @@ Without the last two you still get the rest, and `missing` says which one was ne
 ```blood
 provide { zmeu.Sys, zmeu.Drive.Linux("/dev/sda") } {
     let a = zmeu.ask(.ScsiReadCapacity16, zmeu.DEFAULT_TIMEOUT)?
-    let c = zmeu.decode_capacity(a.data)?
+    let c = zgriptor.scsi.Capacity16.decode(a.data)?
 }
 ```
 
