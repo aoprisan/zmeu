@@ -1,0 +1,323 @@
+/// The drive service, and what its answers mean. `ask` judges every answer in one place, so the real
+/// layer and the fake one are read by the same rules.
+namespace zmeu
+
+/// A system call failed with this errno (x86-64 and arm64 use the same numbers).
+@derive(Copy, Eq, Show)
+pub struct Errno { pub code: i32 }
+
+/// What the kernel gave back with an answer, before anyone judged it.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// The value that `NVME_IOCTL_ADMIN_CMD` returned: 0, or the Status field of the completion.
+    Nvme { code: u32 }
+    /// `status`, `host_status`, `driver_status` and `resid` of `struct sg_io_hdr`.
+    Scsi { status: u8, host: u16, driver: u16, resid: i32 }
+    /// A value of the block layer. No command was sent.
+    Block
+}
+
+/// What came back from a query that the kernel accepted. That does not mean that it worked.
+@derive(Eq, Show)
+pub struct Reply {
+    /// The whole buffer, including what the drive did not fill.
+    pub data: Vec<u8>
+    pub sense: Vec<u8>
+    pub status: Status
+}
+
+/// A drive that can be asked. `ask` is the way to use it.
+pub service Drive {
+    /// Sends one query and returns whatever came back, unjudged.
+    fn send(query: Query, timeout: Timeout) -> Reply fails { Errno }
+    /// The NVMe namespace that was opened, if it was one.
+    fn nsid() -> Option<Nsid>
+}
+
+/// The answer to a query that worked. `data` holds only the bytes that the drive sent.
+@derive(Eq, Show)
+pub struct Answer {
+    pub query: Query
+    pub data: Vec<u8>
+    /// Sense data, if there was any although the command worked.
+    pub sense: Vec<u8>
+    pub status: Status
+}
+
+@derive(Copy, Eq, Show)
+pub enum Permission {
+    /// To open the device file for reading.
+    ReadDevice
+    /// `CAP_SYS_RAWIO`: Linux wants it for ATA PASS-THROUGH, also if the file can be opened.
+    SysRawio
+    /// `CAP_SYS_ADMIN`: Linux wants it for NVMe log pages, and older versions for every NVMe command.
+    SysAdmin
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotDrive {
+    /// Not a block device, nor an NVMe controller or SCSI generic device.
+    FileKind
+    /// A part of a drive. Open the whole one.
+    Partition
+    /// It takes neither NVMe nor SCSI commands, like a virtio or a loop device.
+    NoCommands
+}
+
+/// Who refused a command, and how.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The driver has no such ioctl.
+    Driver
+    /// Sense key ILLEGAL REQUEST, with code 20h (operation code) or 24h (field in CDB). For an ATA query this is
+    /// a bridge or a drive without ATA PASS-THROUGH.
+    IllegalRequest { asc: u8, ascq: u8 }
+    /// The drive aborted the ATA command: it lacks it, or the feature is turned off.
+    AtaAbort
+    /// Invalid opcode, field or log page.
+    Nvme(zgriptor.nvme.CompletionStatus)
+}
+
+/// Where a command got lost between the computer and the drive.
+@derive(Copy, Eq, Show)
+pub enum Link {
+    Scsi { host: u16, driver: u16 }
+    /// Path related status.
+    Nvme(zgriptor.nvme.CompletionStatus)
+    /// EIO.
+    InputOutput
+}
+
+/// The drive reported an error of its own.
+@derive(Eq, Show)
+pub enum Report {
+    Nvme(zgriptor.nvme.CompletionStatus)
+    Scsi { status: u8, sense: Option<zgriptor.scsi.Sense> }
+}
+
+/// What is wrong with an answer.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    /// zgriptor cannot decode it.
+    Decode(zgriptor.DecodeError)
+    /// The ATA checksum does not fit: the bytes add up to `sum`, not to zero.
+    Checksum { sum: u8 }
+    /// Every byte is the same, which no drive means.
+    Blank
+    /// More bytes missing than were asked for, or a negative number.
+    Residual { resid: i32 }
+    /// CHECK CONDITION without sense data that can be read.
+    Sense(zgriptor.DecodeError)
+    /// The layer gave a status of another protocol, or a wrong length.
+    Kind
+}
+
+/// Why a query gave no data.
+@derive(Eq, Show)
+pub enum Error {
+    NoPermission(Permission)
+    NotADrive(NotDrive)
+    Unsupported(Refusal)
+    /// The time ran out. For NVMe also a command that Linux cancelled, for example because it reset the
+    /// controller: it does not tell the two apart.
+    Timeout
+    Gone
+    Transport(Link)
+    Device(Report)
+    Malformed(Flaw)
+    /// Any other system error, such as no memory.
+    System(Errno)
+}
+
+// Linux `include/uapi/asm-generic/errno-base.h` and `errno.h`.
+priv const EPERM: i32 = 1
+priv const EINTR: i32 = 4
+priv const EIO: i32 = 5
+priv const ENXIO: i32 = 6
+priv const EACCES: i32 = 13
+priv const ENODEV: i32 = 19
+priv const ENOTTY: i32 = 25
+priv const EOPNOTSUPP: i32 = 95
+priv const ETIMEDOUT: i32 = 110
+
+/// What an errno of an ioctl means. Linux 6.8 returns EPERM for a SCSI command and EACCES for an NVMe command
+/// that the process may not send (`scsi_ioctl.c`, `nvme/host/ioctl.c`), and EINTR for an NVMe
+/// command that it cancelled (`nvme_execute_rq`).
+pub fn errno_error(q: Query, e: Errno) -> Error {
+    let nvme = command.build(q) is .Nvme(_)
+    match e.code {
+        EPERM | EACCES => .NoPermission(if nvme { .SysAdmin } else { .SysRawio })
+        ENOTTY | EOPNOTSUPP => .Unsupported(.Driver)
+        ENODEV | ENXIO => .Gone
+        ETIMEDOUT => .Timeout
+        EINTR if nvme => .Timeout
+        EIO => .Transport(.InputOutput)
+        _ => .System(e)
+    }
+}
+
+priv fn nvme_error(code: u32) -> Error {
+    let s = zgriptor.nvme.CompletionStatus.from_status((code & 0x7fff).to_u16())
+    match s.code_type {
+        // Invalid Command Opcode and Invalid Field in Command. Base 2.1, Figure 101.
+        .Generic if s.code == 0x01 || s.code == 0x02 => .Unsupported(.Nvme(s))
+        // Invalid Log Page. Base 2.1, Figure 102.
+        .CommandSpecific if s.code == 0x09 => .Unsupported(.Nvme(s))
+        // Command Aborted By Host: the driver gave up.
+        .PathRelated if s.code == 0x71 => .Timeout
+        .PathRelated => .Transport(.Nvme(s))
+        _ => .Device(.Nvme(s))
+    }
+}
+
+/// Whether the ATA registers say that the command worked: ERR (bit 0) and DF (bit 5) are clear, and DRDY (bit 6) is
+/// set, which it is not in a block of zeros.
+priv fn ata_worked(r: zgriptor.scsi.AtaRegisters) -> bool { r.status & 0x21 == 0 && r.status & 0x40 != 0 }
+
+/// Reads CHECK CONDITION. Returns if the command worked all the same.
+priv fn check_condition(q: Query, raw: [u8]) fails { Error } {
+    let decoded = if q.is_ata() { try zgriptor.scsi.Sense.decode_pass_through(raw) } else { try zgriptor.scsi.Sense.decode(raw) }
+    let s = match move decoded {
+        .Ok(v) => v
+        .Err(e) => fail .Malformed(.Sense(e))
+    }
+    // About an earlier command: this one was not carried out.
+    if s.deferred { fail .Device(.Scsi { status: CHECK_CONDITION, sense: .Some(s) }) }
+    let asc: u8 = if s.asc is .Value(n) { n } else { 0 }
+    let ascq: u8 = if s.ascq is .Value(n) { n } else { 0 }
+    if s.key is .IllegalRequest && (asc == 0x20 || asc == 0x24) { fail .Unsupported(.IllegalRequest { asc, ascq }) }
+    if q.is_ata() {
+        // An illegal request never reached the drive, so there are no registers, whatever the bytes say.
+        if !(s.key is .IllegalRequest) && s.ata is .Some(r) {
+            if (s.key is .NoSense || s.key is .RecoveredError) && ata_worked(r) { return }
+            // ERR with ABRT, bit 2 of the error field. ACS-3, 6.3.2.
+            if s.key is .AbortedCommand && r.status & 0x01 != 0 && r.error & 0x04 != 0 { fail .Unsupported(.AtaAbort) }
+        }
+    } else if s.key is .NoSense || s.key is .RecoveredError { return }
+    fail .Device(.Scsi { status: CHECK_CONDITION, sense: .Some(s) })
+}
+
+// SCSI status codes: Linux `include/scsi/scsi_proto.h`.
+priv const CHECK_CONDITION: u8 = 0x02
+
+/// Checks the status first, then how much data there is.
+priv fn judge_scsi(q: Query, r: Reply, status: u8, host: u16, driver: u16, resid: i32) -> Vec<u8> fails { Error } {
+    // Linux `include/scsi/scsi_status.h`: DID_NO_CONNECT, DID_TIME_OUT, DID_BAD_TARGET.
+    match host {
+        0 => {}
+        0x01 | 0x04 => fail .Gone
+        0x03 => fail .Timeout
+        _ => fail .Transport(.Scsi { host, driver })
+    }
+    // 8 (DRIVER_SENSE) only says that there is sense data. 6 (DRIVER_TIMEOUT) and the others come from Linux before 5.14.
+    match driver & 0x0f {
+        0 | 8 => {}
+        6 => fail .Timeout
+        _ => fail .Transport(.Scsi { host, driver })
+    }
+    match status & 0x3e {
+        0 => {}
+        CHECK_CONDITION => check_condition(q, r.sense)?
+        _ => fail .Device(.Scsi { status, sense: .None })
+    }
+    let size = r.data.len()
+    if resid < 0 || resid.to_u64() > size { fail .Malformed(.Residual { resid }) }
+    r.data[0..size - resid.to_u64()].to_vec()
+}
+
+priv fn is_blank(data: [u8]) -> bool {
+    for b in data { if b != data[0] { return false } }
+    true
+}
+
+priv fn byte_sum(data: [u8]) -> u8 {
+    let sum: u64 = 0
+    for b in data { sum += b.to_u64() }
+    (sum & 0xff).to_u8()
+}
+
+/// Whether the data is what was asked for. A bridge can report success and send nonsense.
+priv fn examine(q: Query, data: [u8]) fails { Flaw, zgriptor.DecodeError } {
+    // Before the decoders, which would take a block of zeros for a drive without features. A namespace
+    // that is not active is all zeros as well (Base 2.1 says so for its own namespace structures, 5.1.13.2).
+    let fixed = match q {
+        .NvmeIdentifyController | .NvmeIdentifyNamespace(_) | .NvmeSmartLog | .NvmeSanitizeStatus => true
+        _ => q.is_ata()
+    }
+    if fixed {
+        let need = command.room(q)
+        if data.len() < need { fail zgriptor.DecodeError.Short { need, got: data.len() } }
+        // A drive that was never sanitized may send a log of zeros.
+        if !(q is .NvmeSanitizeStatus) && is_blank(data) { fail Flaw.Blank }
+    }
+    match q {
+        .NvmeIdentifyController => { let _ = zgriptor.nvme.IdentifyController.decode(data)? }
+        .NvmeIdentifyNamespace(_) => { let _ = zgriptor.nvme.IdentifyNamespace.decode(data)? }
+        .NvmeSmartLog => { let _ = zgriptor.nvme.SmartLog.decode(data)? }
+        .NvmeSanitizeStatus => { let _ = zgriptor.nvme.SanitizeStatus.decode(data)? }
+        .AtaIdentifyDevice | .AtaIdentifyPacketDevice => {
+            let d = zgriptor.ata.IdentifyDevice.decode(data)?
+            if d.checksum is .Invalid { sum } { fail Flaw.Checksum { sum } }
+        }
+        .AtaSmartData => {
+            let d = zgriptor.ata.SmartData.decode(data)?
+            if !d.checksum_valid { fail Flaw.Checksum { sum: byte_sum(data) } }
+        }
+        .AtaSmartThresholds => {
+            let d = zgriptor.ata.SmartThresholds.decode(data)?
+            if !d.checksum_valid { fail Flaw.Checksum { sum: byte_sum(data) } }
+        }
+        .ScsiInquiry => { let _ = zgriptor.scsi.Inquiry.decode(data)? }
+        .ScsiSupportedPages => { let _ = zgriptor.scsi.SupportedPages.decode(data)? }
+        .ScsiUnitSerial => { let _ = zgriptor.scsi.UnitSerial.decode(data)? }
+        .ScsiDeviceIdentification(_) => { let _ = zgriptor.scsi.DeviceIdentification.decode(data)? }
+        .ScsiBlockCharacteristics => { let _ = zgriptor.scsi.BlockCharacteristics.decode(data)? }
+        .ScsiReadCapacity16 => { let _ = zgriptor.scsi.Capacity16.decode(data)? }
+        .BlockBytes | .BlockLogicalSize | .BlockPhysicalSize => if data.len() != 8 { fail Flaw.Kind }
+    }
+}
+
+/// Decides what a reply means. A call that returned is not yet a command that worked.
+pub fn judge(q: Query, move r: Reply) -> Answer fails { Error } {
+    let status = r.status
+    let data: Vec<u8> = match (command.build(q), status) {
+        (.Nvme(_), .Nvme { code }) => {
+            if code != 0 { fail nvme_error(code) }
+            r.data.clone()
+        }
+        (.Scsi(_), .Scsi { status: s, host, driver, resid }) => judge_scsi(q, r, s, host, driver, resid)?
+        (.Block(_), .Block) => r.data.clone()
+        _ => fail .Malformed(.Kind)
+    }
+    examine(q, data) catch {
+        zgriptor.DecodeError.Short { need, got } => fail .Malformed(.Decode(.Short { need, got }))
+        zgriptor.DecodeError.Mismatch { at, want, got } => fail .Malformed(.Decode(.Mismatch { at, want, got }))
+        zgriptor.DecodeError.BadLength { at, declared } => fail .Malformed(.Decode(.BadLength { at, declared }))
+        Flaw.Checksum { sum } => fail .Malformed(.Checksum { sum })
+        Flaw.Blank => fail .Malformed(.Blank)
+        Flaw.Kind => fail .Malformed(.Kind)
+        Flaw.Decode(e) => fail .Malformed(.Decode(e))
+        Flaw.Residual { resid } => fail .Malformed(.Residual { resid })
+        Flaw.Sense(e) => fail .Malformed(.Sense(e))
+    }
+    Answer { query: q, data, sense: r.sense.clone(), status }
+}
+
+/// How often a query is repeated after UNIT ATTENTION.
+priv const ATTENTION_TRIES: u64 = 3
+
+/// Asks the drive one thing. A drive reports UNIT ATTENTION once after a reset or a new medium, in place
+/// of an answer, so that query is sent again.
+pub fn ask(q: Query, timeout: Timeout) -> Answer needs { Drive } fails { Error } {
+    for _ in 1..ATTENTION_TRIES {
+        let first = try once(q, timeout)
+        if first is .Err(.Device(.Scsi { sense: .Some(s), .. })) && s.key is .UnitAttention { continue }
+        return (move first)?
+    }
+    once(q, timeout)?
+}
+
+priv fn once(q: Query, timeout: Timeout) -> Answer needs { Drive } fails { Error } {
+    let r = Drive.send(q, timeout) catch { e => fail errno_error(q, e) }
+    judge(q, move r)?
+}

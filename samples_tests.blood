@@ -1,0 +1,149 @@
+/// Made-up structures for the tests. They follow the layouts that zgriptor decodes.
+namespace zmeu.samples
+
+/// Sets the last byte so that all of them add up to zero.
+pub fn seal(mut b: Vec<u8>) {
+    let last = b.len() - 1
+    b[last] = 0
+    let sum: u64 = 0
+    for x in b { sum += x.to_u64() }
+    b[last] = ((256 - sum % 256) % 256).to_u8()
+}
+
+pub fn set_word(mut b: Vec<u8>, at: u64, w: u64) {
+    b[at * 2] = (w & 0xff).to_u8()
+    b[at * 2 + 1] = (w >> 8 & 0xff).to_u8()
+}
+
+/// Writes text with the bytes of each word swapped, as ATA does.
+pub fn set_ata_text(mut b: Vec<u8>, word: u64, words: u64, text: str) {
+    let t = std.bytes.of_str(text)
+    for i in 0..words * 2 {
+        b[word * 2 + (i ^ 1)] = if i < t.len() { t[i] } else { ' ' }
+    }
+}
+
+pub fn set_text(mut b: Vec<u8>, at: u64, size: u64, text: str) {
+    let t = std.bytes.of_str(text)
+    for i in 0..size { b[at + i] = if i < t.len() { t[i] } else { ' ' } }
+}
+
+/// SMART supported and enabled, a World Wide Name, and a valid checksum.
+pub fn ata_identify() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(512, 0)
+    set_word(mut b, 0, 0x0040)
+    set_ata_text(mut b, 10, 10, "SERIAL-1234")
+    set_ata_text(mut b, 23, 4, "FW1")
+    set_ata_text(mut b, 27, 20, "MADE-UP DISK")
+    set_word(mut b, 49, 0x0200)
+    set_word(mut b, 60, 0x1000)
+    set_word(mut b, 82, 0x0001)
+    set_word(mut b, 83, 0x4000)
+    set_word(mut b, 85, 0x0001)
+    set_word(mut b, 87, 0x4100)
+    set_word(mut b, 108, 0x5001)
+    set_word(mut b, 109, 0x0203)
+    set_word(mut b, 110, 0x0405)
+    set_word(mut b, 111, 0x0607)
+    b[510] = 0xa5
+    seal(mut b)
+    b
+}
+
+pub fn ata_packet() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(512, 0)
+    set_word(mut b, 0, 0x8580)
+    set_ata_text(mut b, 10, 10, "CD-1")
+    set_ata_text(mut b, 27, 20, "MADE-UP DVD")
+    b
+}
+
+/// Revision 1 and one attribute, with a valid checksum. It serves for both SMART tables.
+pub fn ata_smart() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(512, 0)
+    b[0] = 1
+    b[2] = 9
+    b[3] = 50
+    b[5] = 99
+    b[6] = 98
+    seal(mut b)
+    b
+}
+
+pub fn nvme_controller() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(4096, 0)
+    set_text(mut b, 4, 20, "NVME-SERIAL-7")
+    set_text(mut b, 24, 40, "MADE-UP NVME")
+    set_text(mut b, 64, 8, "FW2")
+    let nqn = std.bytes.of_str("nqn.2014-08.org.example:NVME-SERIAL-7")
+    for i in 0..nqn.len() { b[768 + i] = nqn[i] }
+    for i in 0..16 { b[112 + i] = 0xc1 }
+    b[3080] = 0x77
+    b
+}
+
+/// 4096 blocks of 512 bytes, with both identifiers.
+pub fn nvme_namespace() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(4096, 0)
+    b[1] = 0x10
+    b[9] = 0x10
+    b[130] = 9
+    for i in 0..16 { b[104 + i] = 0xa0 + i.to_u8() }
+    for i in 0..8 { b[120 + i] = 0xb0 + i.to_u8() }
+    b
+}
+
+pub fn nvme_smart() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(512, 0)
+    b[1] = 0x2c
+    b[2] = 0x01
+    b[3] = 100
+    b
+}
+
+pub fn inquiry(kind: u8, vendor: str) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(36, 0)
+    b[0] = kind
+    b[2] = 6
+    b[3] = 2
+    b[4] = 31
+    set_text(mut b, 8, 8, vendor)
+    set_text(mut b, 16, 16, "MADE-UP DISK")
+    set_text(mut b, 32, 4, "FW1")
+    b
+}
+
+pub fn page(code: u8, body: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0, code, (body.len() >> 8).to_u8(), (body.len() & 0xff).to_u8()]
+    for x in body { b.push(x) }
+    b
+}
+
+pub fn characteristics() -> Vec<u8> {
+    let body: Vec<u8> = Vec.filled(60, 0)
+    body[1] = 1
+    page(0xb1, body)
+}
+
+/// 4096 blocks of 512 bytes.
+pub fn capacity() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(32, 0)
+    b[6] = 0x0f
+    b[7] = 0xff
+    b[10] = 2
+    b
+}
+
+pub fn number(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..8 { b.push((n >> (i * 8) & 0xff).to_u8()) }
+    b
+}
+
+/// Fixed format sense data.
+pub fn sense(key: u8, asc: u8, ascq: u8) -> Vec<u8> { [0x70, 0, key, 0, 0, 0, 0, 10, 0, 0, 0, 0, asc, ascq, 0, 0, 0, 0] }
+
+/// Descriptor format sense data with an ATA Status Return descriptor.
+pub fn ata_sense(key: u8, asc: u8, ascq: u8, error: u8, status: u8) -> Vec<u8> {
+    [0x72, key, asc, ascq, 0, 0, 0, 14, 0x09, 12, 0, error, 0, 1, 0, 0, 0, 0, 0, 0, 0, status]
+}

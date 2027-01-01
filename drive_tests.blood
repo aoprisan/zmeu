@@ -1,0 +1,187 @@
+namespace zmeu
+
+priv fn one(q: Query, act: Act) -> Result<Answer, Error> {
+    provide { Drive.Fake([Step { query: q, act: act.clone() }], .None) } { try ask(q, DEFAULT_TIMEOUT) }
+}
+
+priv fn scsi(status: u8, host: u16, driver: u16, resid: i32) -> Act {
+    .Raw(Reply { data: samples.inquiry(0, "MAKER"), sense: [], status: .Scsi { status, host, driver, resid } })
+}
+
+test "good data of every protocol" {
+    let a = one(.AtaIdentifyDevice, .Good(samples.ata_identify()))?
+    assert a.data == samples.ata_identify() && a.query is .AtaIdentifyDevice
+    assert one(.AtaIdentifyPacketDevice, .Good(samples.ata_packet())).is_ok()
+    assert one(.AtaSmartData, .Good(samples.ata_smart())).is_ok()
+    assert one(.AtaSmartThresholds, .Good(samples.ata_smart())).is_ok()
+    assert one(.NvmeIdentifyController, .Good(samples.nvme_controller())).is_ok()
+    assert one(.NvmeIdentifyNamespace(1), .Good(samples.nvme_namespace())).is_ok()
+    assert one(.NvmeSmartLog, .Good(samples.nvme_smart())).is_ok()
+    assert one(.NvmeSanitizeStatus, .Good(Vec.filled(512, 0))).is_ok()
+    assert one(.ScsiInquiry, .Good(samples.inquiry(0, "MAKER"))).is_ok()
+    assert one(.ScsiReadCapacity16, .Good(samples.capacity())).is_ok()
+    assert one(.BlockBytes, .Good(samples.number(512))).is_ok()
+    // The unused end of the buffer is cut off.
+    let page = samples.page(0x80, [0x41, 0x42])
+    assert one(.ScsiUnitSerial, .Good(page.clone()))?.data == page
+}
+
+test "short data" {
+    for q in Query.all() {
+        let r = one(q, .Short { data: samples.ata_identify(), keep: 3 })
+        assert r is .Err(.Malformed(_))
+    }
+    assert one(.AtaIdentifyDevice, .Short { data: samples.ata_identify(), keep: 511 }) == .Err(.Malformed(.Decode(.Short { need: 512, got: 511 })))
+}
+
+test "nonsense from a bridge" {
+    assert one(.AtaIdentifyDevice, .Good(Vec.filled(512, 0))) == .Err(.Malformed(.Blank))
+    assert one(.AtaIdentifyDevice, .Good(Vec.filled(512, 0xff))) == .Err(.Malformed(.Blank))
+    assert one(.NvmeIdentifyNamespace(1), .Good(Vec.filled(4096, 0))) == .Err(.Malformed(.Blank))
+    let bad = samples.ata_identify()
+    bad[60] = bad[60] ^ 1
+    assert one(.AtaIdentifyDevice, .Good(bad)) is .Err(.Malformed(.Checksum { .. }))
+    let smart = samples.ata_smart()
+    smart[100] = 1
+    assert one(.AtaSmartData, .Good(smart)) == .Err(.Malformed(.Checksum { sum: 1 }))
+    assert one(.ScsiUnitSerial, .Good(samples.page(0x83, []))) == .Err(.Malformed(.Decode(.Mismatch { at: 1, want: 0x80, got: 0x83 })))
+}
+
+test "garbage never traps" (seed: u64) {
+    for q in Query.all() {
+        for n in 0..16 {
+            let r = one(q, .Garbage { seed: seed % 0x10000 + n })
+            assert if r is .Ok(a) { a.data.len() <= command.room(q) } else { r is .Err(.Malformed(_)) }
+        }
+    }
+}
+
+test "a call that returned is not a command that worked" {
+    let q: Query = .ScsiInquiry
+    assert one(q, scsi(0, 0, 0, 0)).is_ok()
+    // DRIVER_SENSE alone is no error.
+    assert one(q, scsi(0, 0, 8, 0)).is_ok()
+    assert one(q, scsi(0, 1, 0, 0)) == .Err(.Gone)
+    assert one(q, scsi(0, 3, 0, 0)) == .Err(.Timeout)
+    assert one(q, scsi(0, 4, 0, 0)) == .Err(.Gone)
+    assert one(q, scsi(0, 7, 0, 0)) == .Err(.Transport(.Scsi { host: 7, driver: 0 }))
+    assert one(q, scsi(0, 0, 6, 0)) == .Err(.Timeout)
+    assert one(q, scsi(0, 0, 7, 0)) == .Err(.Transport(.Scsi { host: 0, driver: 7 }))
+    // BUSY
+    assert one(q, scsi(8, 0, 0, 0)) == .Err(.Device(.Scsi { status: 8, sense: .None }))
+    assert one(q, scsi(0, 0, 0, -1)) == .Err(.Malformed(.Residual { resid: -1 }))
+    assert one(q, scsi(0, 0, 0, 37)) == .Err(.Malformed(.Residual { resid: 37 }))
+    assert one(q, scsi(0, 0, 0, 36)) is .Err(.Malformed(_))
+    // CHECK CONDITION with no sense data.
+    assert one(q, scsi(2, 0, 8, 0)) == .Err(.Malformed(.Sense(.Short { need: 8, got: 0 })))
+    // A status of another protocol.
+    assert one(q, .Raw(Reply { data: [], sense: [], status: .Block })) == .Err(.Malformed(.Kind))
+}
+
+test "sense data decides" {
+    let q: Query = .ScsiReadCapacity16
+    let data = samples.capacity()
+    // RECOVERED ERROR: it worked.
+    let r = one(q, .CheckCondition { sense: samples.sense(1, 0x17, 1), data: data.clone() })?
+    assert r.data == data && r.sense.len() == 18
+    assert one(q, .CheckCondition { sense: samples.sense(5, 0x20, 0), data: [] }) == .Err(.Unsupported(.IllegalRequest { asc: 0x20, ascq: 0 }))
+    assert one(q, .CheckCondition { sense: samples.sense(5, 0x24, 0), data: [] }) == .Err(.Unsupported(.IllegalRequest { asc: 0x24, ascq: 0 }))
+    let .Err(.Device(.Scsi { status, sense: .Some(s) })) = one(q, .CheckCondition { sense: samples.sense(2, 0x3a, 0), data: [] }) else { return assert false }
+    assert status == 2 && s.key is .NotReady && s.asc == .Value(0x3a)
+    // Deferred: about an earlier command, so the data of this one never came.
+    let late = samples.sense(1, 0, 0)
+    late[0] = 0x71
+    assert one(q, .CheckCondition { sense: late, data: data.clone() }) is .Err(.Device(_))
+    assert one(q, .CheckCondition { sense: [0x55, 0, 0, 0, 0, 0, 0, 0], data: data.clone() }) is .Err(.Malformed(.Sense(_)))
+}
+
+test "ATA pass-through" {
+    let q: Query = .AtaIdentifyDevice
+    let data = samples.ata_identify()
+    assert one(q, .NoPassThrough) == .Err(.Unsupported(.IllegalRequest { asc: 0x20, ascq: 0 }))
+    // CHECK CONDITION although the command worked, as a SAT layer answers CK_COND: with and without 00h/1Dh.
+    assert one(q, .CheckCondition { sense: samples.ata_sense(1, 0, 0x1d, 0, 0x50), data: data.clone() })?.data == data
+    assert one(q, .CheckCondition { sense: samples.ata_sense(0, 0, 0, 0, 0x50), data: data.clone() })?.data == data
+    // ABRT
+    assert one(q, .CheckCondition { sense: samples.ata_sense(0xb, 0, 0, 0x04, 0x51), data: [] }) == .Err(.Unsupported(.AtaAbort))
+    // An interface CRC error is not a refusal.
+    assert one(q, .CheckCondition { sense: samples.ata_sense(0xb, 0x47, 0, 0x80, 0x51), data: [] }) is .Err(.Device(_))
+    // "Worked", but the device fault bit or the error bit is set, or there are no registers.
+    assert one(q, .CheckCondition { sense: samples.ata_sense(1, 0, 0x1d, 0, 0x70), data: data.clone() }) is .Err(.Device(_))
+    assert one(q, .CheckCondition { sense: samples.ata_sense(1, 0, 0x1d, 0, 0x51), data: data.clone() }) is .Err(.Device(_))
+    assert one(q, .CheckCondition { sense: samples.ata_sense(1, 0, 0x1d, 0, 0), data: data.clone() }) is .Err(.Device(_))
+    assert one(q, .CheckCondition { sense: [0x72, 1, 0, 0x1d, 0, 0, 0, 0], data: data.clone() }) is .Err(.Device(_))
+}
+
+priv fn bad(code: u32) -> Act { .Raw(Reply { data: samples.nvme_smart(), sense: [], status: .Nvme { code } }) }
+
+test "NVMe status" {
+    let q: Query = .NvmeSmartLog
+    assert one(q, bad(0)).is_ok()
+    // With the "do not retry" bit, as drives send it.
+    assert one(q, bad(0x4001)) is .Err(.Unsupported(.Nvme(_)))
+    assert one(q, bad(0x4002)) is .Err(.Unsupported(.Nvme(_)))
+    assert one(q, bad(0x0109)) is .Err(.Unsupported(.Nvme(_)))
+    assert one(q, bad(0x0006)) is .Err(.Device(.Nvme(_)))
+    assert one(q, bad(0x0281)) is .Err(.Device(.Nvme(_)))
+    assert one(q, bad(0x0370)) is .Err(.Transport(.Nvme(_)))
+    assert one(q, bad(0x0371)) == .Err(.Timeout)
+}
+
+priv fn fail_with(q: Query, code: i32) -> Result<Answer, Error> { one(q, .Fail(Errno { code })) }
+
+test "system errors, and the permission that is missing" {
+    assert fail_with(.AtaSmartData, 1) == .Err(.NoPermission(.SysRawio))
+    assert fail_with(.NvmeSmartLog, 13) == .Err(.NoPermission(.SysAdmin))
+    assert fail_with(.ScsiInquiry, 25) == .Err(.Unsupported(.Driver))
+    assert fail_with(.ScsiInquiry, 6) == .Err(.Gone)
+    assert fail_with(.ScsiInquiry, 19) == .Err(.Gone)
+    assert fail_with(.ScsiInquiry, 5) == .Err(.Transport(.InputOutput))
+    assert fail_with(.ScsiInquiry, 4) == .Err(.System(Errno { code: 4 }))
+    assert fail_with(.NvmeSmartLog, 4) == .Err(.Timeout)
+    assert fail_with(.ScsiInquiry, 12) == .Err(.System(Errno { code: 12 }))
+}
+
+test "timeout, and a drive that vanishes for good" {
+    for q in Query.all() { assert one(q, .Timeout) == .Err(.Timeout) }
+    let script: Vec<Step> = [
+        Step { query: .ScsiInquiry, act: .Good(samples.inquiry(0, "MAKER")) }
+        Step { query: .ScsiInquiry, act: .Vanish }
+        Step { query: .ScsiReadCapacity16, act: .Good(samples.capacity()) }
+    ]
+    provide { Drive.Fake(move script, .None) } {
+        assert (try ask(.ScsiInquiry, 1000)).is_ok()
+        assert (try ask(.ScsiInquiry, 1000)) == .Err(.Gone)
+        assert (try ask(.ScsiReadCapacity16, 1000)) == .Err(.Gone)
+    }
+}
+
+test "unit attention is asked again, but not for ever" {
+    let q: Query = .ScsiReadCapacity16
+    let attention = Act.CheckCondition { sense: samples.sense(6, 0x29, 0), data: [] }
+    let once_only: Vec<Step> = [Step { query: q, act: attention.clone() }, Step { query: q, act: .Good(samples.capacity()) }]
+    provide { Drive.Fake(move once_only, .None) } { assert (try ask(q, 1000)).is_ok() }
+    let .Err(.Device(.Scsi { sense: .Some(s), .. })) = one(q, attention) else { return assert false }
+    assert s.key is .UnitAttention
+}
+
+test "any reply is judged without a trap" {
+    verify.property(seed: 11, trials: 3000) { mut t =>
+        let all = Query.all()
+        let q = all[t.pick(all.len())]
+        let data: Vec<u8> = []
+        for _ in 0..t.pick(600) { data.push(t.draw<u8>()) }
+        let sense: Vec<u8> = []
+        for _ in 0..t.pick(97) { sense.push(t.draw<u8>()) }
+        if sense.len() > 0 && t.pick(2) == 0 { sense[0] = 0x70 + (sense[0] & 3) }
+        let status: Status = match t.pick(4) {
+            0 => .Nvme { code: t.draw<u32>() }
+            1 => .Block
+            2 => .Scsi { status: 2, host: 0, driver: 8, resid: t.draw<i32>() }
+            _ => .Scsi { status: t.draw<u8>(), host: t.draw<u16>(), driver: t.draw<u16>(), resid: t.draw<i32>() }
+        }
+        let size = data.len()
+        let r = try judge(q, Reply { data, sense, status })
+        if r is .Ok(a) { a.data.len() <= size } else { true }
+    }
+}

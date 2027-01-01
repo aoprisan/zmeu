@@ -1,0 +1,40 @@
+name: check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install just, Clang and the kernel headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends just clang linux-libc-dev libc6-dev linux-libc-dev-arm64-cross libc6-dev-arm64-cross
+      # The version matches the pin in workspace.blood. The installer checks the archive's
+      # SHA-256 itself; the line below checks the installer.
+      - name: Install Blood 0.0.30
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+          echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  $RUNNER_TEMP/install.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch the packages in package.lock
+        run: blood pkg fetch
+      - name: Check, test, lint, read-only check
+        run: just all
+      - name: Compare with the kernel headers
+        run: just abi

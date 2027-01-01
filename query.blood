@@ -1,0 +1,117 @@
+/// Read-only access to real drives on Linux. The raw answers go to `zgriptor`, which decodes them.
+/// Everything that can be asked is in `Query`. Nothing here takes a command, an opcode or a CDB.
+namespace zmeu
+
+/// A namespace of an NVMe controller. 0 and FFFFFFFFh do not name one (NVMe Base 2.1, Figure 92).
+pub type Nsid = u32 where self >= 1 && self <= 0xffff_fffe
+
+/// How long a drive may take, in milliseconds. Linux raises an SG_IO timeout under 7 seconds to 7
+/// seconds (`BLK_MIN_SG_TIMEOUT`).
+pub type Timeout = u32 where self >= 1 && self <= 600_000
+
+/// Long enough for a sleeping disk to spin up.
+pub const DEFAULT_TIMEOUT: Timeout = 30_000
+
+/// How much space to offer for an answer whose length is not fixed.
+@derive(Copy, Eq, Show)
+pub enum Room {
+    /// 252 bytes. Some old devices read only the low byte of the length.
+    Usual
+    /// 4096 bytes, for a page that did not fit.
+    Large
+}
+
+/// Everything that can be asked of a drive. The list is closed: each entry reads, and none changes the
+/// contents or the settings of a drive. A sleeping disk may wake up to answer.
+@derive(Copy, Eq, Show)
+pub enum Query {
+    /// Identify, CNS 01h.
+    NvmeIdentifyController
+    /// Identify, CNS 00h.
+    NvmeIdentifyNamespace(Nsid)
+    /// Get Log Page 02h, for the whole controller.
+    NvmeSmartLog
+    /// Get Log Page 81h.
+    NvmeSanitizeStatus
+    /// IDENTIFY DEVICE.
+    AtaIdentifyDevice
+    /// IDENTIFY PACKET DEVICE, for optical drives.
+    AtaIdentifyPacketDevice
+    /// SMART READ DATA.
+    AtaSmartData
+    /// SMART READ THRESHOLDS.
+    AtaSmartThresholds
+    /// Standard INQUIRY data, its first 36 bytes.
+    ScsiInquiry
+    /// VPD page 00h.
+    ScsiSupportedPages
+    /// VPD page 80h.
+    ScsiUnitSerial
+    /// VPD page 83h.
+    ScsiDeviceIdentification(Room)
+    /// VPD page B1h.
+    ScsiBlockCharacteristics
+    /// READ CAPACITY(16).
+    ScsiReadCapacity16
+    /// What Linux says, without asking the drive: its size in bytes (`BLKGETSIZE64`).
+    BlockBytes
+    /// The logical block size that Linux uses (`BLKSSZGET`).
+    BlockLogicalSize
+    /// The physical block size that Linux uses (`BLKPBSZGET`).
+    BlockPhysicalSize
+}
+
+/// Every kind of query once, for tests and for listings.
+pub fn Query.all() -> Vec<Query> {
+    [
+        .NvmeIdentifyController
+        .NvmeIdentifyNamespace(1)
+        .NvmeSmartLog
+        .NvmeSanitizeStatus
+        .AtaIdentifyDevice
+        .AtaIdentifyPacketDevice
+        .AtaSmartData
+        .AtaSmartThresholds
+        .ScsiInquiry
+        .ScsiSupportedPages
+        .ScsiUnitSerial
+        .ScsiDeviceIdentification(.Usual)
+        .ScsiDeviceIdentification(.Large)
+        .ScsiBlockCharacteristics
+        .ScsiReadCapacity16
+        .BlockBytes
+        .BlockLogicalSize
+        .BlockPhysicalSize
+    ]
+}
+
+/// Whether the query is an ATA command, sent through the SAT layer.
+pub fn Query.is_ata(q: Query) -> bool {
+    match q {
+        .AtaIdentifyDevice | .AtaIdentifyPacketDevice | .AtaSmartData | .AtaSmartThresholds => true
+        _ => false
+    }
+}
+
+/// A short name, also used for files and JSON.
+pub fn Query.name(q: Query) -> str {
+    match q {
+        .NvmeIdentifyController => "nvme-identify-controller"
+        .NvmeIdentifyNamespace(_) => "nvme-identify-namespace"
+        .NvmeSmartLog => "nvme-smart"
+        .NvmeSanitizeStatus => "nvme-sanitize"
+        .AtaIdentifyDevice => "ata-identify-device"
+        .AtaIdentifyPacketDevice => "ata-identify-packet-device"
+        .AtaSmartData => "ata-smart-data"
+        .AtaSmartThresholds => "ata-smart-thresholds"
+        .ScsiInquiry => "scsi-inquiry"
+        .ScsiSupportedPages => "scsi-vpd-supported-pages"
+        .ScsiUnitSerial => "scsi-vpd-unit-serial"
+        .ScsiDeviceIdentification(_) => "scsi-vpd-device-identification"
+        .ScsiBlockCharacteristics => "scsi-vpd-block-characteristics"
+        .ScsiReadCapacity16 => "scsi-read-capacity-16"
+        .BlockBytes => "block-bytes"
+        .BlockLogicalSize => "block-logical-size"
+        .BlockPhysicalSize => "block-physical-size"
+    }
+}

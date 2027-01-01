@@ -1,0 +1,58 @@
+namespace zmeu.command
+
+priv fn cdb(q: zmeu.Query) -> Vec<u8> {
+    match build(q) {
+        .Scsi(c) => c.cdb[0..c.size.to_u64()].to_vec()
+        _ => []
+    }
+}
+
+priv fn nvme(q: zmeu.Query) -> Option<Nvme> { if build(q) is .Nvme(c) { .Some(c) } else { .None } }
+
+// The expected bytes were worked out by hand from the tables that command.blood names.
+test "SCSI commands" {
+    assert cdb(.ScsiInquiry) == [0x12, 0, 0, 0, 36, 0]
+    assert cdb(.ScsiSupportedPages) == [0x12, 1, 0x00, 0, 252, 0]
+    assert cdb(.ScsiUnitSerial) == [0x12, 1, 0x80, 0, 252, 0]
+    assert cdb(.ScsiDeviceIdentification(.Usual)) == [0x12, 1, 0x83, 0, 252, 0]
+    assert cdb(.ScsiDeviceIdentification(.Large)) == [0x12, 1, 0x83, 0x10, 0, 0]
+    assert cdb(.ScsiBlockCharacteristics) == [0x12, 1, 0xb1, 0, 252, 0]
+    assert cdb(.ScsiReadCapacity16) == [0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0]
+}
+
+test "ATA commands" {
+    assert cdb(.AtaIdentifyDevice) == [0x85, 0x08, 0x0e, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xec, 0]
+    assert cdb(.AtaIdentifyPacketDevice) == [0x85, 0x08, 0x0e, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xa1, 0]
+    assert cdb(.AtaSmartData) == [0x85, 0x08, 0x0e, 0, 0xd0, 0, 1, 0, 0, 0, 0x4f, 0, 0xc2, 0, 0xb0, 0]
+    assert cdb(.AtaSmartThresholds) == [0x85, 0x08, 0x0e, 0, 0xd1, 0, 1, 0, 0, 0, 0x4f, 0, 0xc2, 0, 0xb0, 0]
+}
+
+test "NVMe commands" {
+    assert nvme(.NvmeIdentifyController) == .Some(Nvme { opcode: 6, nsid: 0, cdw10: 1, room: 4096 })
+    assert nvme(.NvmeIdentifyNamespace(7)) == .Some(Nvme { opcode: 6, nsid: 7, cdw10: 0, room: 4096 })
+    assert nvme(.NvmeSmartLog) == .Some(Nvme { opcode: 2, nsid: 0xffff_ffff, cdw10: 0x007f_8002, room: 512 })
+    assert nvme(.NvmeSanitizeStatus) == .Some(Nvme { opcode: 2, nsid: 0xffff_ffff, cdw10: 0x007f_8081, room: 512 })
+}
+
+test "every query is a read from the closed list" {
+    let seen: u64 = 0
+    for q in zmeu.Query.all() {
+        seen += 1
+        match build(q) {
+            .Nvme(c) => assert c.opcode == 0x06 || c.opcode == 0x02
+            .Scsi(c) => {
+                assert c.cdb[0] == 0x12 || c.cdb[0] == 0x9e || c.cdb[0] == 0x85
+                if c.cdb[0] == 0x9e { assert c.cdb[1] == 0x10 }
+                if c.cdb[0] == 0x85 {
+                    // From the device, by PIO Data-In, and nothing else.
+                    assert c.cdb[1] == 0x08 && c.cdb[2] & 0x08 != 0
+                    assert c.cdb[14] == 0xec || c.cdb[14] == 0xa1 || (c.cdb[14] == 0xb0 && (c.cdb[4] == 0xd0 || c.cdb[4] == 0xd1))
+                }
+                assert q.is_ata() == (c.cdb[0] == 0x85)
+            }
+            .Block(_) => {}
+        }
+        assert room(q) >= 8 && room(q) <= 4096
+    }
+    assert seen == 18
+}

@@ -1,0 +1,173 @@
+/// The bytes of each command. Pure functions, no I/O. `tools/readonly.sh` refuses any opcode that is
+/// not in its list, and any number in the builders that is not one of the constants below.
+///
+/// "Base 2.1" is the NVM Express Base Specification, Revision 2.1. "ACS-3" is the draft T13/2161-D
+/// Revision 5. "SAT" is the proposal T10/04-262r8a, which became ATA PASS-THROUGH. "Seagate" is the
+/// SCSI Commands Reference Manual, 100293068 Rev. J, a vendor document that follows SPC-5 and SBC-4.
+namespace zmeu.command
+
+/// NVMe Identify. Base 2.1, 5.1.13.
+priv const NVME_IDENTIFY: u8 = 0x06
+/// NVMe Get Log Page. Base 2.1, 5.1.12.
+priv const NVME_GET_LOG_PAGE: u8 = 0x02
+/// Identify Namespace data structure. Base 2.1, Figure 310.
+priv const CNS_NAMESPACE: u32 = 0x00
+/// Identify Controller data structure. Base 2.1, Figure 310.
+priv const CNS_CONTROLLER: u32 = 0x01
+/// SMART / Health Information log. Base 2.1, Figure 202.
+priv const LOG_SMART: u32 = 0x02
+/// Sanitize Status log. Base 2.1, Figure 202.
+priv const LOG_SANITIZE: u32 = 0x81
+/// Command Dword 10 bit 15 (RAE). Without it, reading the log clears the event that the drive
+/// holds for the host. Base 2.1, Figure 197.
+priv const LOG_RETAIN_EVENT: u32 = 0x8000
+/// Command Dword 10 bits 31:16 (NUMDL): 128 dwords, counted from zero. Base 2.1, Figure 197.
+priv const LOG_512_BYTES: u32 = 0x007f_0000
+/// Both logs cover the whole controller or subsystem. Base 2.1, 5.1.12.1.
+priv const NSID_ALL: u32 = 0xffff_ffff
+
+/// SCSI INQUIRY. Seagate Table 58.
+priv const SCSI_INQUIRY: u8 = 0x12
+/// SCSI SERVICE ACTION IN(16). Seagate Table 121.
+priv const SCSI_SERVICE_ACTION_IN: u8 = 0x9e
+/// Byte 1 bits 4:0 of it: READ CAPACITY(16). Seagate Table 121.
+priv const ACTION_READ_CAPACITY: u8 = 0x10
+/// ATA PASS-THROUGH(16). SAT Table 5.
+priv const SCSI_ATA_PASS_THROUGH: u8 = 0x85
+/// INQUIRY byte 1 bit 0 (EVPD).
+priv const INQUIRY_EVPD: u8 = 0x01
+priv const PAGE_SUPPORTED: u8 = 0x00
+priv const PAGE_SERIAL: u8 = 0x80
+priv const PAGE_IDENTIFICATION: u8 = 0x83
+priv const PAGE_CHARACTERISTICS: u8 = 0xb1
+
+/// Byte 1 bits 4:1 (PROTOCOL): 4, PIO Data-In, with EXTEND clear. SAT Tables 2 and 5.
+priv const PASS_PIO_IN: u8 = 0x08
+/// Byte 2: T_DIR (bit 3) from the device, BYT_BLOK (bit 2) in blocks, T_LENGTH (bits 1:0) 2, in the count
+/// field. CK_COND (bit 5) stays clear: the registers are not needed if the command worked. SAT Table 5.
+priv const PASS_ONE_WAY_IN: u8 = 0x0e
+/// Byte 6: the count, one block of 512 bytes.
+priv const PASS_ONE_BLOCK: u8 = 0x01
+/// ACS-3, 7.12.
+priv const ATA_IDENTIFY_DEVICE: u8 = 0xec
+/// ACS-3, 7.13.
+priv const ATA_IDENTIFY_PACKET_DEVICE: u8 = 0xa1
+/// ACS-3, 7.48.
+priv const ATA_SMART: u8 = 0xb0
+/// ACS-3, 7.48.6.
+priv const SMART_READ_DATA: u8 = 0xd0
+/// Not in ACS-3, which dropped it. From Linux `include/linux/ata.h` and smartmontools.
+priv const SMART_READ_THRESHOLDS: u8 = 0xd1
+/// LBA bits 15:8 for every SMART command. ACS-3 Table 129.
+priv const SMART_LBA_MID: u8 = 0x4f
+/// LBA bits 23:16 for every SMART command. ACS-3 Table 129.
+priv const SMART_LBA_HIGH: u8 = 0xc2
+
+/// Length of both Identify data structures. Base 2.1, 5.1.13.
+priv const IDENTIFY_BYTES: u32 = 0x1000
+priv const BLOCK_BYTES: u32 = 0x200
+priv const INQUIRY_BYTES: u32 = 0x24
+priv const PAGE_BYTES: u32 = 0xfc
+priv const LARGE_PAGE_BYTES: u32 = 0x1000
+priv const CAPACITY_BYTES: u32 = 0x20
+priv const LOW_BYTE: u32 = 0xff
+priv const ONE_BYTE: u32 = 0x08
+
+/// An admin command that returns data. The Dwords that are not here are zero.
+@derive(Copy, Eq, Show)
+pub struct Nvme {
+    pub opcode: u8
+    pub nsid: u32
+    pub cdw10: u32
+    /// Bytes that the controller returns.
+    pub room: u32
+}
+
+/// A CDB for a command that returns data. Only the first `size` bytes are sent.
+@derive(Copy, Eq, Show)
+pub struct Scsi {
+    pub cdb: [u8; 16]
+    pub size: u8
+    /// Bytes that the device may return.
+    pub room: u32
+}
+
+/// A value that Linux knows about a block device.
+@derive(Copy, Eq, Show)
+pub enum Block { Bytes, LogicalSize, PhysicalSize }
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Nvme(Nvme)
+    Scsi(Scsi)
+    Block(Block)
+}
+
+priv fn identify(cns: u32, nsid: u32) -> Command {
+    .Nvme(Nvme { opcode: NVME_IDENTIFY, nsid, cdw10: cns, room: IDENTIFY_BYTES })
+}
+
+priv fn log(page: u32) -> Command {
+    .Nvme(Nvme { opcode: NVME_GET_LOG_PAGE, nsid: NSID_ALL, cdw10: LOG_512_BYTES | LOG_RETAIN_EVENT | page, room: BLOCK_BYTES })
+}
+
+/// Seagate Table 58: the allocation length is in bytes 3 and 4.
+priv fn inquiry(evpd: u8, page: u8, room: u32) -> Command {
+    .Scsi(Scsi {
+        cdb: [SCSI_INQUIRY, evpd, page, (room >> ONE_BYTE & LOW_BYTE).to_u8(), (room & LOW_BYTE).to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        size: 6
+        room
+    })
+}
+
+/// Seagate Table 121: the allocation length is in bytes 10 to 13.
+priv fn capacity() -> Command {
+    .Scsi(Scsi {
+        cdb: [SCSI_SERVICE_ACTION_IN, ACTION_READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, CAPACITY_BYTES.to_u8(), 0, 0]
+        size: 16
+        room: CAPACITY_BYTES
+    })
+}
+
+/// SAT Table 5: features in byte 4, count in 6, LBA in 8, 10 and 12, device in 13, command in 14.
+priv fn pass_through(ata: u8, feature: u8, lba_mid: u8, lba_high: u8) -> Command {
+    .Scsi(Scsi {
+        cdb: [SCSI_ATA_PASS_THROUGH, PASS_PIO_IN, PASS_ONE_WAY_IN, 0, feature, 0, PASS_ONE_BLOCK, 0, 0, 0, lba_mid, 0, lba_high, 0, ata, 0]
+        size: 16
+        room: BLOCK_BYTES
+    })
+}
+
+/// The command for a query.
+pub fn build(q: zmeu.Query) -> Command {
+    match q {
+        // CNS 01h does not use the namespace (Base 2.1, Figure 310), so it is zero.
+        .NvmeIdentifyController => identify(CNS_CONTROLLER, 0)
+        .NvmeIdentifyNamespace(n) => identify(CNS_NAMESPACE, n)
+        .NvmeSmartLog => log(LOG_SMART)
+        .NvmeSanitizeStatus => log(LOG_SANITIZE)
+        .AtaIdentifyDevice => pass_through(ATA_IDENTIFY_DEVICE, 0, 0, 0)
+        .AtaIdentifyPacketDevice => pass_through(ATA_IDENTIFY_PACKET_DEVICE, 0, 0, 0)
+        .AtaSmartData => pass_through(ATA_SMART, SMART_READ_DATA, SMART_LBA_MID, SMART_LBA_HIGH)
+        .AtaSmartThresholds => pass_through(ATA_SMART, SMART_READ_THRESHOLDS, SMART_LBA_MID, SMART_LBA_HIGH)
+        .ScsiInquiry => inquiry(0, 0, INQUIRY_BYTES)
+        .ScsiSupportedPages => inquiry(INQUIRY_EVPD, PAGE_SUPPORTED, PAGE_BYTES)
+        .ScsiUnitSerial => inquiry(INQUIRY_EVPD, PAGE_SERIAL, PAGE_BYTES)
+        .ScsiDeviceIdentification(.Usual) => inquiry(INQUIRY_EVPD, PAGE_IDENTIFICATION, PAGE_BYTES)
+        .ScsiDeviceIdentification(.Large) => inquiry(INQUIRY_EVPD, PAGE_IDENTIFICATION, LARGE_PAGE_BYTES)
+        .ScsiBlockCharacteristics => inquiry(INQUIRY_EVPD, PAGE_CHARACTERISTICS, PAGE_BYTES)
+        .ScsiReadCapacity16 => capacity()
+        .BlockBytes => .Block(.Bytes)
+        .BlockLogicalSize => .Block(.LogicalSize)
+        .BlockPhysicalSize => .Block(.PhysicalSize)
+    }
+}
+
+/// How many bytes an answer can have. Block layer values are 8 bytes, low byte first.
+pub fn room(q: zmeu.Query) -> u64 {
+    match build(q) {
+        .Nvme(c) => c.room.to_u64()
+        .Scsi(c) => c.room.to_u64()
+        .Block(_) => 8
+    }
+}

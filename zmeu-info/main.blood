@@ -1,0 +1,2 @@
+namespace zmeu_info
+pub fn nothing() {}

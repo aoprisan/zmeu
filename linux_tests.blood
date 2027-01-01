@@ -1,0 +1,114 @@
+namespace zmeu
+
+// Sizes and offsets that Clang gives for <scsi/sg.h> and <linux/nvme_ioctl.h>, for x86-64 and arm64 alike
+// (tools/abi.sh).
+test "struct sg_io_hdr" {
+    assert std.mem.size_of<SgIoHdr>() == 88
+    assert std.mem.offset_of<SgIoHdr>("interface_id") == 0
+    assert std.mem.offset_of<SgIoHdr>("direction") == 4
+    assert std.mem.offset_of<SgIoHdr>("cmd_len") == 8
+    assert std.mem.offset_of<SgIoHdr>("mx_sb_len") == 9
+    assert std.mem.offset_of<SgIoHdr>("iovec_count") == 10
+    assert std.mem.offset_of<SgIoHdr>("dxfer_len") == 12
+    assert std.mem.offset_of<SgIoHdr>("dxferp") == 16
+    assert std.mem.offset_of<SgIoHdr>("cmdp") == 24
+    assert std.mem.offset_of<SgIoHdr>("sbp") == 32
+    assert std.mem.offset_of<SgIoHdr>("timeout") == 40
+    assert std.mem.offset_of<SgIoHdr>("flags") == 44
+    assert std.mem.offset_of<SgIoHdr>("pack_id") == 48
+    assert std.mem.offset_of<SgIoHdr>("usr_ptr") == 56
+    assert std.mem.offset_of<SgIoHdr>("status") == 64
+    assert std.mem.offset_of<SgIoHdr>("masked_status") == 65
+    assert std.mem.offset_of<SgIoHdr>("msg_status") == 66
+    assert std.mem.offset_of<SgIoHdr>("sb_len_wr") == 67
+    assert std.mem.offset_of<SgIoHdr>("host_status") == 68
+    assert std.mem.offset_of<SgIoHdr>("driver_status") == 70
+    assert std.mem.offset_of<SgIoHdr>("resid") == 72
+    assert std.mem.offset_of<SgIoHdr>("duration") == 76
+    assert std.mem.offset_of<SgIoHdr>("info") == 80
+}
+
+test "struct nvme_passthru_cmd" {
+    assert std.mem.size_of<NvmeAdminCmd>() == 72
+    assert std.mem.offset_of<NvmeAdminCmd>("opcode") == 0
+    assert std.mem.offset_of<NvmeAdminCmd>("flags") == 1
+    assert std.mem.offset_of<NvmeAdminCmd>("rsvd1") == 2
+    assert std.mem.offset_of<NvmeAdminCmd>("nsid") == 4
+    assert std.mem.offset_of<NvmeAdminCmd>("cdw2") == 8
+    assert std.mem.offset_of<NvmeAdminCmd>("cdw3") == 12
+    assert std.mem.offset_of<NvmeAdminCmd>("metadata") == 16
+    assert std.mem.offset_of<NvmeAdminCmd>("addr") == 24
+    assert std.mem.offset_of<NvmeAdminCmd>("metadata_len") == 32
+    assert std.mem.offset_of<NvmeAdminCmd>("data_len") == 36
+    assert std.mem.offset_of<NvmeAdminCmd>("cdw10") == 40
+    assert std.mem.offset_of<NvmeAdminCmd>("cdw11") == 44
+    assert std.mem.offset_of<NvmeAdminCmd>("cdw12") == 48
+    assert std.mem.offset_of<NvmeAdminCmd>("cdw13") == 52
+    assert std.mem.offset_of<NvmeAdminCmd>("cdw14") == 56
+    assert std.mem.offset_of<NvmeAdminCmd>("cdw15") == 60
+    assert std.mem.offset_of<NvmeAdminCmd>("timeout_ms") == 64
+    assert std.mem.offset_of<NvmeAdminCmd>("result") == 68
+}
+
+test "memory is checked before every copy" {
+    provide { Sys } {
+        let m = map(8192)?
+        let data: Vec<u8> = [1, 2, 3, 4]
+        let ok = put(m, 8188, data) && take(m, 8188, 4) == data
+        let zeroed = take(m, 0, 4) == [0, 0, 0, 0]
+        let refused = !put(m, 8189, data) && !put(m, 8193, data) && !put(m, 0xffff_ffff_ffff_ffff, data)
+        let empty = take(m, 8189, 4).is_empty() && take(m, 0xffff_ffff_ffff_ffff, 2).is_empty() && take(m, 0, 8193).is_empty()
+        unmap(move m)
+        assert ok && zeroed && refused && empty
+    }
+}
+
+test "the mapping has room for every query" {
+    for q in Query.all() {
+        let room = command.room(q)
+        assert mapping_size(room.to_u32()) >= DATA_AT + room
+    }
+}
+
+test "only NVMe controllers and SCSI generic devices among the character devices" {
+    for name in ["nvme0", "nvme12", "sg3"] { assert is_drive_node(name) }
+    for name in ["nvme", "sg", "nvme0n1", "st0", "nst0", "watchdog", "sg0x", "tty1", "nvme-fabrics", "sgx_enclave", ""] { assert !is_drive_node(name) }
+}
+
+// Nothing here opens a device: the checks refuse each path before that.
+test "files that are not drives are never opened" {
+    provide { Sys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("file")?
+        std.sys.Fs.write(file, [1, 2, 3])?
+        assert (try resolve_drive(file)) == .Err(.NotADrive(.FileKind))
+        assert (try resolve_drive(dir.path())) == .Err(.NotADrive(.FileKind))
+        assert (try resolve_drive(dir.join("missing")?)) == .Err(.System(Errno { code: 2 }))
+        let layer = try { provide { Drive.Linux(file) } { Drive.nsid() } }
+        assert layer is .Err(.NotADrive(.FileKind))
+        assert (try resolve_drive("")) == .Err(.System(Errno { code: 2 }))
+    }
+}
+
+test "the kernel takes the structs, and refuses a file that is no drive" {
+    provide { Sys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("file")?
+        std.sys.Fs.write(file, [1, 2, 3])?
+        // Below the check of the file type, to reach the ioctls.
+        let fd = open_read_only(file)?
+        let wrong: u64 = 0
+        for q in Query.all() {
+            let r = match command.build(q) {
+                .Scsi(c) => try run_scsi(fd, c, 1000)
+                .Nvme(c) => try run_nvme(fd, c, 1000)
+                .Block(b) => try run_block(fd, b)
+            }
+            if r != .Err(Errno { code: ENOTTY }) { wrong += 1 }
+        }
+        shut(fd)
+        assert wrong == 0
+    }
+}

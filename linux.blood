@@ -1,0 +1,277 @@
+/// The only file that talks to the kernel. Every C binding, ioctl number and pointer is here.
+///
+/// The ioctl numbers and struct layouts were read from the kernel's own headers with Clang, for x86-64 and for
+/// arm64, and are the same on both: `tools/abi.sh` repeats that.
+namespace zmeu
+
+/// `O_RDONLY | O_NONBLOCK | O_CLOEXEC`. O_RDONLY is 0: nothing here ever asks for write access.
+priv const OPEN_FLAGS: i32 = 0x80800
+/// `PROT_READ | PROT_WRITE` and `MAP_PRIVATE | MAP_ANONYMOUS`, for memory of this process only.
+priv const MEMORY_ACCESS: i32 = 0x3
+priv const MEMORY_KIND: i32 = 0x22
+
+/// `SG_IO`, <scsi/sg.h>.
+priv const IOCTL_SG_IO: u64 = 0x2285
+/// `NVME_IOCTL_ADMIN_CMD`, <linux/nvme_ioctl.h>.
+priv const IOCTL_NVME_ADMIN: u64 = 0xc0484e41
+/// `BLKGETSIZE64`, `BLKSSZGET` and `BLKPBSZGET`, <linux/fs.h>.
+priv const IOCTL_BLOCK_BYTES: u64 = 0x80081272
+priv const IOCTL_BLOCK_LOGICAL: u64 = 0x1268
+priv const IOCTL_BLOCK_PHYSICAL: u64 = 0x127b
+
+/// `SG_DXFER_FROM_DEV`. The other directions are not defined here.
+priv const FROM_DEVICE: i32 = -3
+/// `SCSI_SENSE_BUFFERSIZE`: Linux never returns more.
+priv const SENSE_BYTES: u64 = 96
+
+/// `struct sg_io_hdr`, 88 bytes. Its fields are private, so that only this package can fill one in.
+@repr(C)
+pub struct SgIoHdr {
+    priv interface_id: i32 = 0x53
+    priv direction: i32 = FROM_DEVICE
+    priv cmd_len: u8 = 0
+    priv mx_sb_len: u8 = 0
+    priv iovec_count: u16 = 0
+    priv dxfer_len: u32 = 0
+    priv dxferp: u64 = 0
+    priv cmdp: u64 = 0
+    priv sbp: u64 = 0
+    priv timeout: u32 = 0
+    priv flags: u32 = 0
+    priv pack_id: i32 = 0
+    priv usr_ptr: u64 = 0
+    priv status: u8 = 0
+    priv masked_status: u8 = 0
+    priv msg_status: u8 = 0
+    priv sb_len_wr: u8 = 0
+    priv host_status: u16 = 0
+    priv driver_status: u16 = 0
+    priv resid: i32 = 0
+    priv duration: u32 = 0
+    priv info: u32 = 0
+}
+
+/// `struct nvme_passthru_cmd`, 72 bytes. Private in the same way.
+@repr(C)
+pub struct NvmeAdminCmd {
+    priv opcode: u8 = 0
+    priv flags: u8 = 0
+    priv rsvd1: u16 = 0
+    priv nsid: u32 = 0
+    priv cdw2: u32 = 0
+    priv cdw3: u32 = 0
+    priv metadata: u64 = 0
+    priv addr: u64 = 0
+    priv metadata_len: u32 = 0
+    priv data_len: u32 = 0
+    priv cdw10: u32 = 0
+    priv cdw11: u32 = 0
+    priv cdw12: u32 = 0
+    priv cdw13: u32 = 0
+    priv cdw14: u32 = 0
+    priv cdw15: u32 = 0
+    priv timeout_ms: u32 = 0
+    priv result: u32 = 0
+}
+
+/// Room for one number. Linux writes 8 bytes for `BLKGETSIZE64` and 4 for the others; both architectures are
+/// little-endian, so the low half is then the number.
+@repr(C) @derive(Copy)
+pub struct Number { priv value: u64 = 0 }
+
+/// The C functions. A program provides it, but cannot call it: every function is private to this package.
+/// `memcpy` is bound twice because a package may not use `std.Unsafe`.
+@target(os: "linux")
+pub shareable extern service Sys {
+    priv fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    priv fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> i64 fails { std.os.Errno } = "mmap"
+    priv fn munmap(addr: u64, len: u64) -> i32 fails { std.os.Errno } = "munmap"
+    priv fn copy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    priv fn copy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    priv fn sg_io(fd: i32, request: u64, ...mut hdr: SgIoHdr) -> i32 fails { std.os.Errno } = "ioctl"
+    priv fn nvme_admin(fd: i32, request: u64, ...mut cmd: NvmeAdminCmd) -> i32 fails { std.os.Errno } = "ioctl"
+    priv fn number(fd: i32, request: u64, ...mut n: Number) -> i32 fails { std.os.Errno } = "ioctl"
+}
+
+/// Zeroed, page-aligned memory for one command. It is linear: code that forgets `unmap` does not compile.
+priv linear struct Mapping { priv addr: u64, priv len: u64 }
+
+priv fn map(len: u64) -> Mapping needs { Sys } fails { Errno } {
+    let addr = Sys.mmap(0, len, MEMORY_ACCESS, MEMORY_KIND, -1, 0) catch { e => fail Errno { code: e.code } }
+    Mapping { addr: addr.to_u64(), len }
+}
+
+priv fn unmap(move m: Mapping) needs { Sys } {
+    let Mapping { addr, len } = move m
+    // It can only fail for an address that was never mapped.
+    let _ = Sys.munmap(addr, len) catch { e => e.code }
+}
+
+priv fn fits(m: Mapping, at: u64, n: u64) -> bool { at <= m.len && n <= m.len - at }
+
+/// Copies all of `src` to offset `at`, or nothing and returns false if it does not fit.
+priv fn put(m: Mapping, at: u64, src: [u8]) -> bool needs { Sys } {
+    if !fits(m, at, src.len()) { return false }
+    let _ = Sys.copy_in(m.addr + at, src, src.len())
+    true
+}
+
+/// Copies `n` bytes from offset `at`. Nothing if they are not all inside.
+priv fn take(m: Mapping, at: u64, n: u64) -> Vec<u8> needs { Sys } {
+    if n == 0 || !fits(m, at, n) { return [] }
+    let out: Vec<u8> = Vec.filled(n, 0)
+    let _ = Sys.copy_out(mut out, m.addr + at, n)
+    out
+}
+
+// The data starts on a page of its own, which every driver accepts for direct transfer.
+priv const SENSE_AT: u64 = 0x200
+priv const DATA_AT: u64 = 0x1000
+priv const PAGE: u64 = 0x1000
+
+/// Whole pages for the CDB, the sense data and `room` bytes of data.
+priv fn mapping_size(room: u32) -> u64 { DATA_AT + (room.to_u64() + PAGE - 1) / PAGE * PAGE }
+
+priv fn run_scsi(fd: i32, c: command.Scsi, timeout: Timeout) -> Reply needs { Sys } fails { Errno } {
+    let m = map(mapping_size(c.room))?
+    let stored = put(m, 0, c.cdb[0..c.size.to_u64()])
+    let h = SgIoHdr {
+        cmd_len: c.size
+        mx_sb_len: SENSE_BYTES.to_u8()
+        dxfer_len: c.room
+        dxferp: m.addr + DATA_AT
+        cmdp: m.addr
+        sbp: m.addr + SENSE_AT
+        timeout
+    }
+    let done: Result<i32, std.os.Errno> = if stored { try Sys.sg_io(fd, IOCTL_SG_IO, mut h) } else { .Ok(0) }
+    let data = take(m, DATA_AT, c.room.to_u64())
+    let sense = take(m, SENSE_AT, std.num.min(h.sb_len_wr.to_u64(), SENSE_BYTES))
+    unmap(move m)
+    if done is .Err(e) { fail Errno { code: e.code } }
+    Reply { data, sense, status: .Scsi { status: h.status, host: h.host_status, driver: h.driver_status, resid: h.resid } }
+}
+
+priv fn run_nvme(fd: i32, c: command.Nvme, timeout: Timeout) -> Reply needs { Sys } fails { Errno } {
+    let m = map(mapping_size(c.room))?
+    let a = NvmeAdminCmd {
+        opcode: c.opcode
+        nsid: c.nsid
+        addr: m.addr + DATA_AT
+        data_len: c.room
+        cdw10: c.cdw10
+        timeout_ms: timeout
+    }
+    let done = try Sys.nvme_admin(fd, IOCTL_NVME_ADMIN, mut a)
+    let data = take(m, DATA_AT, c.room.to_u64())
+    unmap(move m)
+    match done {
+        // 0, or a positive status of the drive.
+        .Ok(n) => Reply { data, sense: [], status: .Nvme { code: n.to_u32() } }
+        .Err(e) => fail Errno { code: e.code }
+    }
+}
+
+priv fn run_block(fd: i32, what: command.Block) -> Reply needs { Sys } fails { Errno } {
+    let n = Number {}
+    let request = match what {
+        .Bytes => IOCTL_BLOCK_BYTES
+        .LogicalSize => IOCTL_BLOCK_LOGICAL
+        .PhysicalSize => IOCTL_BLOCK_PHYSICAL
+    }
+    let _ = Sys.number(fd, request, mut n) catch { e => fail Errno { code: e.code } }
+    let data: Vec<u8> = []
+    for i in 0..8 { data.push((n.value >> (i * 8) & 0xff).to_u8()) }
+    Reply { data, sense: [], status: .Block }
+}
+
+priv fn io_error(kind: std.sys.IoKind) -> Error {
+    match kind {
+        .Denied | .NotPermitted => .NoPermission(.ReadDevice)
+        .NotFound => .System(Errno { code: 2 })
+        .NotDir => .System(Errno { code: 20 })
+        .Other { code } => .System(Errno { code })
+        _ => .System(Errno { code: EIO })
+    }
+}
+
+priv fn is_digits(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return false } }
+    !s.is_empty()
+}
+
+/// Whether a character device may be opened by this name: an NVMe controller or a SCSI generic device.
+/// Opening some others does something, for example to a tape or a watchdog, so they are never tried.
+pub fn is_drive_node(name: str) -> bool {
+    (name.starts_with("nvme") && is_digits(name[4..name.len()])) || (name.starts_with("sg") && is_digits(name[2..name.len()]))
+}
+
+/// The last part of a path.
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+// The file type in `st_mode`: Linux `include/uapi/linux/stat.h`.
+priv const TYPE_MASK: u16 = 0xf000
+priv const TYPE_BLOCK: u16 = 0x6000
+priv const TYPE_CHARACTER: u16 = 0x2000
+
+/// Follows links and checks what the file is, all before it is opened. Returns the path of the device itself.
+priv fn resolve_drive(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
+    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
+    let name = base_name(real)
+    match st.mode & TYPE_MASK {
+        TYPE_BLOCK => {
+            if std.sys.Fs.exists("/sys/class/block/$name/partition") ?? false { fail .NotADrive(.Partition) }
+        }
+        TYPE_CHARACTER => if !is_drive_node(name) { fail .NotADrive(.FileKind) }
+        _ => fail .NotADrive(.FileKind)
+    }
+    real
+}
+
+/// The namespace ID that Linux gives for an NVMe block device. The number in its name is another one.
+priv fn read_nsid(real: str) -> Option<Nsid> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/sys/class/block/${base_name(real)}/nsid") ?? { return .None }
+    let n = std.num.parse_u64(text.trim()) ?? { return .None }
+    if n > 0xffff_ffff { return .None }
+    Nsid.check(n.to_u32())
+}
+
+priv fn open_read_only(real: str) -> i32 needs { Sys } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(real) catch { std.Malformed { .. } => fail .System(Errno { code: 2 }) }
+        Sys.open(name, OPEN_FLAGS) catch {
+            e => match e.code {
+                EPERM | EACCES => fail .NoPermission(.ReadDevice)
+                ENODEV | ENXIO => fail .Gone
+                n => fail .System(Errno { code: n })
+            }
+        }
+    }
+}
+
+priv fn shut(fd: i32) needs { Sys } { let _ = Sys.close(fd) catch { e => e.code } }
+
+/// A real drive: a block device such as `/dev/sda` or `/dev/nvme0n1`, an NVMe controller such as `/dev/nvme0`,
+/// or a SCSI generic device such as `/dev/sg0`. Opened for reading only, and closed at the end of `provide`.
+/// The program has to provide `zmeu.Sys` and `std.sys.Fs` beside it.
+pub layer Drive.Linux(path: str): Drive needs { Sys, std.sys.Fs } fails { Error } {
+    let real: str = resolve_drive(path)?
+    let opened: Option<Nsid> = read_nsid(real)
+    let fd: i32 = open_read_only(real)?
+    defer shut(fd)
+
+    fn send(query: Query, timeout: Timeout) -> Reply fails { Errno } {
+        match command.build(query) {
+            .Scsi(c) => run_scsi(fd, c, timeout)?
+            .Nvme(c) => run_nvme(fd, c, timeout)?
+            .Block(b) => run_block(fd, b)?
+        }
+    }
+
+    fn nsid() -> Option<Nsid> { opened }
+}

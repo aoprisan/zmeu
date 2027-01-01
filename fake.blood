@@ -1,0 +1,117 @@
+namespace zmeu
+
+/// How a scripted drive behaves when it gets a query.
+@derive(Eq, Show)
+pub enum Act {
+    /// These bytes, and success.
+    Good(Vec<u8>)
+    /// The first `keep` of these bytes, and success. The rest of the buffer stays zero.
+    Short { data: Vec<u8>, keep: u64 }
+    /// A full buffer of nonsense, and success.
+    Garbage { seed: u64 }
+    Timeout
+    /// The drive is unplugged. Every later query fails as well.
+    Vanish
+    /// CHECK CONDITION with this sense data, and these bytes in the buffer.
+    CheckCondition { sense: Vec<u8>, data: Vec<u8> }
+    /// A bridge that does not know ATA PASS-THROUGH.
+    NoPassThrough
+    /// Any reply, as it is.
+    Raw(Reply)
+    /// The system call fails.
+    Fail(Errno)
+}
+
+@derive(Eq, Show)
+pub struct Step { pub query: Query, pub act: Act }
+
+/// Fixed format sense data: ILLEGAL REQUEST, invalid command operation code.
+priv fn no_such_command() -> Vec<u8> { [0x70, 0, 5, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0] }
+
+priv fn padded(data: [u8], keep: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(size, 0)
+    for i in 0..size { if i < keep && i < data.len() { out[i] = data[i] } }
+    out
+}
+
+/// A reply with the status that the protocol of the query uses.
+priv fn success(q: Query, data: [u8], keep: u64) -> Reply {
+    let size = command.room(q)
+    let sent = std.num.min(std.num.min(keep, data.len()), size)
+    match command.build(q) {
+        // NVMe has no count of the bytes sent, so a short answer leaves a short buffer here.
+        .Nvme(_) => Reply { data: data[0..sent].to_vec(), sense: [], status: .Nvme { code: 0 } }
+        .Scsi(_) => Reply {
+            data: padded(data, sent, size)
+            sense: []
+            status: .Scsi { status: 0, host: 0, driver: 0, resid: (size - sent).to_i32() }
+        }
+        .Block(_) => Reply { data: data[0..sent].to_vec(), sense: [], status: .Block }
+    }
+}
+
+priv fn checked(q: Query, sense: [u8], data: [u8]) -> Reply {
+    Reply {
+        data: padded(data, data.len(), command.room(q))
+        sense: sense.to_vec()
+        status: .Scsi { status: CHECK_CONDITION, host: 0, driver: 8, resid: 0 }
+    }
+}
+
+priv fn perform(q: Query, act: Act) -> Reply fails { Errno } {
+    match act {
+        .Good(data) => success(q, data, data.len())
+        .Short { data, keep } => success(q, data, keep)
+        .Garbage { seed } => {
+            let noise: Vec<u8> = []
+            let x = seed & 0xffff
+            for _ in 0..command.room(q) {
+                // A small linear congruential generator; the numbers stay far below an overflow.
+                x = (x * 25173 + 13849) % 65536
+                noise.push((x >> 8).to_u8())
+            }
+            success(q, noise, noise.len())
+        }
+        // SG_IO reports it in host_status, NVMe cancels the command.
+        .Timeout => match command.build(q) {
+            .Scsi(_) => Reply {
+                data: padded([], 0, command.room(q))
+                sense: []
+                status: .Scsi { status: 0, host: 3, driver: 0, resid: command.room(q).to_i32() }
+            }
+            .Nvme(_) => fail Errno { code: EINTR }
+            .Block(_) => fail Errno { code: ETIMEDOUT }
+        }
+        .Vanish => fail Errno { code: ENODEV }
+        .CheckCondition { sense, data } => checked(q, sense, data)
+        .NoPassThrough => checked(q, no_such_command(), [])
+        .Raw(r) => r.clone()
+        .Fail(e) => fail e
+    }
+}
+
+/// Set once the drive is gone. The lower bits say which steps were used.
+priv const GONE: u64 = 0x8000_0000_0000_0000
+
+/// A scripted drive, for tests. A query takes the first step for it that was not used yet, and repeats the last one.
+/// A query without a step fails as if the driver did not know it. Only the first 63 steps count.
+pub layer Drive.Fake(move script: Vec<Step>, opened: Option<Nsid>): Drive {
+    let used: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn send(query: Query, _timeout: Timeout) -> Reply fails { Errno } {
+        let before = used.load(.SeqCst)
+        if before & GONE != 0 { fail Errno { code: ENODEV } }
+        let pick: Option<u64> = .None
+        for i in 0..std.num.min(script.len(), 63) {
+            if script[i].query != query { continue }
+            pick = .Some(i)
+            if before >> i & 1 == 0 { break }
+        }
+        let i = pick ?? { fail Errno { code: ENOTTY } }
+        let bit: u64 = 1 << i
+        let _ = used.fetch_or(if script[i].act is .Vanish { bit | GONE } else { bit }, .SeqCst)
+        perform(query, script[i].act)?
+    }
+
+    fn nsid() -> Option<Nsid> { opened }
+}
