@@ -7,8 +7,7 @@ Package {
     // `Ffi.symbols` lists every C function that linux.blood may call.
     ffi: Ffi { symbols: ["open", "close", "ioctl", "mmap", "munmap", "memcpy"] }
     deps: [
-        // The commit to tag as v0.1.0. Change `rev` to `tag: "v0.1.0"` once the tag exists.
-        Dep { name: "zgriptor", source: .Git { url: "https://github.com/aoprisan/zgriptor.git", rev: "36912d10a622c54354a1e74d1fc985cedc7054d8" }, caps: [] }
+        Dep { name: "zgriptor", source: .Git { url: "https://github.com/aoprisan/zgriptor.git", tag: "v0.1.0" }, caps: [] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

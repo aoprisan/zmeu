@@ -5,7 +5,7 @@ Package {
     deps: [
         // zmeu is the only package that may call C, and only from linux.blood.
         Dep { name: "zmeu", caps: [], allow_ffi: true }
-        Dep { name: "zgriptor", source: .Git { url: "https://github.com/aoprisan/zgriptor.git", rev: "36912d10a622c54354a1e74d1fc985cedc7054d8" }, caps: [] }
+        Dep { name: "zgriptor", source: .Git { url: "https://github.com/aoprisan/zgriptor.git", tag: "v0.1.0" }, caps: [] }
     ]
     caps: [.Fs, .Stdio, .Env]
 }

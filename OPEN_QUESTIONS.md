@@ -35,7 +35,5 @@ What is not verified is listed here, and not guessed in the code.
 
 ## For `zgriptor`
 
-- It has no tag `v0.1.0` yet, so the dependency names the commit `36912d1`. Once that is tagged, change `rev` to
-  `tag: "v0.1.0"` in `package.blood` and `zmeu-info/package.blood`, and run `blood pkg lock`.
 - `scsi.Capacity16.decode` wants 32 bytes. Linux sends 16 for every ATA drive, and the rest is reserved. `zmeu.decode_capacity` fills them
   with zeros, but a capture keeps the 16 bytes as they came, and `zgriptor` refuses that fixture for now.
